@@ -1,0 +1,350 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * ATELIER — Design tokens
+ * A restrained, warm palette: ivory paper, deep forest green, champagne gold.
+ * Luxury in appearance, simplicity in experience, power in functionality.
+ */
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-sans-stack);
+  --font-mono: var(--font-mono-stack);
+  --font-display: var(--font-display-stack);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  /* Atelier gold scale — decorative metal, used with restraint */
+  --color-gold: var(--gold);
+  --color-gold-strong: var(--gold-strong);
+  --color-gold-soft: var(--gold-soft);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.5rem;
+
+  /* Typography — system stacks, no fetches: a Didone-flavoured display
+     serif for headlines, the platform's own sans for the rest. */
+  --font-sans-stack: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono-stack: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --font-display-stack: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+
+  /* Paper & ink */
+  --background: #f6f4ee;
+  --foreground: #20241f;
+  --card: #fcfbf6;
+  --card-foreground: #20241f;
+  --popover: #fbfaf5;
+  --popover-foreground: #20241f;
+
+  /* Deep forest green — the primary */
+  --primary: #1e3b2c;
+  --primary-foreground: #f1efe4;
+
+  /* Parchment surfaces */
+  --secondary: #ede9de;
+  --secondary-foreground: #29352f;
+  --muted: #efebdf;
+  --muted-foreground: #6c6a5f;
+  --accent: #e9ece0;
+  --accent-foreground: #29352f;
+
+  /* Oxblood, not neon */
+  --destructive: #8f3a2d;
+
+  /* Warm hairlines */
+  --border: #e3dfd2;
+  --input: #dcd8c9;
+  --ring: #a8863f;
+
+  /* Champagne gold */
+  --gold: #a4863c;
+  --gold-strong: #8a6d2f;
+  --gold-soft: #f1e9d4;
+
+  /* Chart series — forest, champagne, sage, oxblood, taupe */
+  --chart-1: #2e5b43;
+  --chart-2: #a4863c;
+  --chart-3: #7c9689;
+  --chart-4: #8f3a2d;
+  --chart-5: #5c5a4e;
+
+  /* Editor chrome */
+  --sidebar: #f0ede4;
+  --sidebar-foreground: #29352f;
+  --sidebar-primary: #1e3b2c;
+  --sidebar-primary-foreground: #f1efe4;
+  --sidebar-accent: #e7e3d6;
+  --sidebar-accent-foreground: #29352f;
+  --sidebar-border: #e0dccd;
+  --sidebar-ring: #a8863f;
+
+  /* Canvas dot grid */
+  --grid-dot: rgba(32, 36, 31, 0.14);
+}
+
+.dark {
+  --background: #101310;
+  --foreground: #e9e6db;
+  --card: #171a17;
+  --card-foreground: #e9e6db;
+  --popover: #151815;
+  --popover-foreground: #e9e6db;
+
+  --primary: #2f5b43;
+  --primary-foreground: #eff0e6;
+
+  --secondary: #1e221e;
+  --secondary-foreground: #d2d5c9;
+  --muted: #1a1e1a;
+  --muted-foreground: #a0a194;
+  --accent: #1f2420;
+  --accent-foreground: #e9e6db;
+
+  --destructive: #c15a4b;
+
+  --border: #262b26;
+  --input: #2c322c;
+  --ring: #c7a567;
+
+  --gold: #c7a567;
+  --gold-strong: #d4b57c;
+  --gold-soft: rgba(199, 165, 103, 0.1);
+
+  --chart-1: #3d704f;
+  --chart-2: #c7a567;
+  --chart-3: #8faa9b;
+  --chart-4: #c15a4b;
+  --chart-5: #8a8676;
+
+  --sidebar: #131613;
+  --sidebar-foreground: #d2d5c9;
+  --sidebar-primary: #2f5b43;
+  --sidebar-primary-foreground: #eff0e6;
+  --sidebar-accent: #1c201c;
+  --sidebar-accent-foreground: #d2d5c9;
+  --sidebar-border: #232823;
+  --sidebar-ring: #c7a567;
+
+  --grid-dot: rgba(233, 230, 219, 0.12);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  /* Refined focus for keyboard users */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--gold) 28%, transparent);
+    color: var(--foreground);
+  }
+}
+
+/* ---------- Atelier utilities ---------- */
+
+/* Small-caps eyebrow label — Rolex-style restraint */
+.eyebrow {
+  font-size: 0.6875rem;
+  letter-spacing: 0.26em;
+  text-transform: uppercase;
+  font-weight: 560;
+  color: var(--gold-strong);
+}
+
+/* A thin champagne rule, fading like light on silk */
+.hairline-gold {
+  height: 1px;
+  background: linear-gradient(90deg, var(--gold), transparent);
+}
+
+/* Signature easing — quiet, confident motion */
+.ease-luxe {
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Warm, layered card shadow */
+.shadow-card {
+  box-shadow:
+    0 1px 2px rgba(32, 36, 31, 0.05),
+    0 12px 32px -16px rgba(32, 36, 31, 0.14);
+}
+.dark .shadow-card {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 16px 40px -20px rgba(0, 0, 0, 0.6);
+}
+.shadow-card-hover {
+  box-shadow:
+    0 1px 2px rgba(32, 36, 31, 0.06),
+    0 24px 48px -20px rgba(32, 36, 31, 0.2);
+}
+.dark .shadow-card-hover {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 28px 56px -24px rgba(0, 0, 0, 0.7);
+}
+
+/* Quiet scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--foreground) 22%, transparent) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--foreground) 20%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--foreground) 32%, transparent);
+  background-clip: content-box;
+}
+
+/* Numerals align like columns in a ledger */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Fine dot grid for the dashboard canvas */
+.dot-grid {
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Shimmer for loading states — a slow sweep of light */
+.shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--foreground) 6%, transparent),
+    transparent
+  );
+  animation: shimmer 1.6s infinite;
+}
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+/* ---------- Phase 4: printing the board ---------- */
+
+/* When the preview room prints, only the page itself goes to paper. */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-root,
+  .print-root * {
+    visibility: visible;
+  }
+  .print-root {
+    position: absolute;
+    inset: 0;
+    display: block;
+    background: none;
+  }
+  .print-root .print-hide {
+    display: none !important;
+  }
+  .print-root [data-preview-page] {
+    transform: none !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+}
+
+/* ---------- Phase 11: presenting & printing the whole board ---------- */
+
+/* The presentation print stack — every page, one sheet each, scaled to
+   the paper. Hidden on screen; the @page rule below shapes the sheet. */
+.print-stack {
+  display: none;
+}
+.print-sheet {
+  overflow: hidden;
+}
+.print-page-board {
+  position: relative;
+  overflow: hidden;
+}
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 0;
+  }
+  .print-root .print-stack {
+    display: block !important;
+  }
+  .print-root .print-stack .print-sheet {
+    page-break-after: always;
+    break-after: page;
+    page-break-inside: avoid;
+  }
+  .print-root .print-stack .print-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  .print-root .print-stack [data-print-page] {
+    border: none !important;
+    box-shadow: none !important;
+    transform-origin: top left !important;
+  }
+}

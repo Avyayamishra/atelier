@@ -1,0 +1,949 @@
+     1→/**
+     2→ * ATELIER — FORMULA FUNCTION REGISTRY
+     3→ *
+     4→ * The catalogue of the formula language: every function a formula may
+     5→ * call, with its arity, scope, types, category and a human signature.
+     6→ * The registry drives three consumers:
+     7→ *
+     8→ *   1. the editor's suggestion list (name, signature, description),
+     9→ *   2. the validator (unknown names, arity, aggregate context rules),
+    10→ *   3. the evaluator (implementation lookup).
+    11→ *
+    12→ * Aggregate functions (SUM, AVG, COUNTD…) consume a per-row expression
+    13→ * and fold it over the current window of rows; everything else is a
+    14→ * plain scalar function over its evaluated arguments.
+    15→ */
+    16→
+    17→import type { FormulaValue, FunctionMeta } from "./types";
+    18→
+    19→/* ------------------------------------------------------------------ *
+    20→ * Scalar helpers shared by implementations
+    21→ * ------------------------------------------------------------------ */
+    22→
+    23→const toNumber = (v: FormulaValue): number | null => {
+    24→  if (typeof v === "number" && Number.isFinite(v)) return v;
+    25→  if (typeof v === "boolean") return v ? 1 : 0;
+    26→  return null;
+    27→};
+    28→
+    29→const toText = (v: FormulaValue): string | null => {
+    30→  if (v === null) return null;
+    31→  if (typeof v === "string") return v;
+    32→  if (typeof v === "number") return String(v);
+    33→  return v ? "true" : "false";
+    34→};
+    35→
+    36→/** A date parsed from an ISO-ish string, or null. */
+    37→function toDate(v: FormulaValue): Date | null {
+    38→  const text = toText(v);
+    39→  if (text === null) return null;
+    40→  const match = /^(\d{4})-(\d{2})(?:-(\d{2}))?/.exec(text.trim());
+    41→  if (match === null) return null;
+    42→  const d = new Date(
+    43→    Number(match[1]),
+    44→    Number(match[2]) - 1,
+    45→    Number(match[3] ?? 1),
+    46→  );
+    47→  return Number.isNaN(d.getTime()) ? null : d;
+    48→}
+    49→
+    50→/** nth 0-based element of a delimiter split, "" when absent. */
+    51→function splitPart(text: string, delimiter: string, index: number): string {
+    52→  if (delimiter === "") return "";
+    53→  const parts = text.split(delimiter);
+    54→  return parts[index] ?? "";
+    55→}
+    56→
+    57→/* ------------------------------------------------------------------ *
+    58→ * The catalogue (metadata + implementation together)
+    59→ * ------------------------------------------------------------------ */
+    60→
+    61→export interface FormulaFunction extends FunctionMeta {
+    62→  /**
+    63→   * Scalar implementation: receives already-evaluated arguments.
+    64→   * Aggregate functions are NOT implemented here — the evaluator folds
+    65→   * them over rows itself.
+    66→   */
+    67→  scalar?: (args: FormulaValue[]) => FormulaValue;
+    68→}
+    69→
+    70→function def(fn: FormulaFunction): FormulaFunction {
+    71→  return fn;
+    72→}
+    73→
+    74→export const FORMULA_FUNCTIONS: Record<string, FormulaFunction> = {
+    75→  /* ---- aggregates (folded by the evaluator) ---- */
+    76→  SUM: def({
+    77→    name: "SUM",
+    78→    signature: "SUM(expr)",
+    79→    description: "Total of every non-null value in the window.",
+    80→    minArgs: 1,
+    81→    maxArgs: 1,
+    82→    scope: "aggregate",
+    83→    argType: "number",
+    84→    returns: "number",
+    85→    category: "aggregate",
+    86→    example: "SUM(Profit) / SUM(Sales) * 100",
+    87→  }),
+    88→  AVG: def({
+    89→    name: "AVG",
+    90→    signature: "AVG(expr)",
+    91→    description: "Mean of the non-null numeric values.",
+    92→    minArgs: 1,
+    93→    maxArgs: 1,
+    94→    scope: "aggregate",
+    95→    argType: "number",
+    96→    returns: "number",
+    97→    category: "aggregate",
+    98→    example: "AVG([Discount]) * 100",
+    99→  }),
+   100→  COUNT: def({
+   101→    name: "COUNT",
+   102→    signature: "COUNT(expr)",
+   103→    description: "Rows where the expression is not null (COUNT() counts rows).",
+   104→    minArgs: 0,
+   105→    maxArgs: 1,
+   106→    scope: "aggregate",
+   107→    argType: "any",
+   108→    returns: "number",
+   109→    category: "aggregate",
+   110→    example: "SUM(Sales) / COUNT([Order ID])",
+   111→  }),
+   112→  COUNTD: def({
+   113→    name: "COUNTD",
+   114→    signature: "COUNTD(expr)",
+   115→    description: "Distinct values the expression takes.",
+   116→    minArgs: 1,
+   117→    maxArgs: 1,
+   118→    scope: "aggregate",
+   119→    argType: "any",
+   120→    returns: "number",
+   121→    category: "aggregate",
+   122→    example: "SUM(Sales) / COUNTD([Customer])",
+   123→  }),
+   124→  MIN: def({
+   125→    name: "MIN",
+   126→    signature: "MIN(expr)",
+   127→    description: "Smallest non-null value.",
+   128→    minArgs: 1,
+   129→    maxArgs: 1,
+   130→    scope: "aggregate",
+   131→    argType: "number",
+   132→    returns: "number",
+   133→    category: "aggregate",
+   134→    example: "MIN([Price])",
+   135→  }),
+   136→  MAX: def({
+   137→    name: "MAX",
+   138→    signature: "MAX(expr)",
+   139→    description: "Largest non-null value.",
+   140→    minArgs: 1,
+   141→    maxArgs: 1,
+   142→    scope: "aggregate",
+   143→    argType: "number",
+   144→    returns: "number",
+   145→    category: "aggregate",
+   146→    example: "MAX([Price])",
+   147→  }),
+   148→  MEDIAN: def({
+   149→    name: "MEDIAN",
+   150→    signature: "MEDIAN(expr)",
+   151→    description: "The middle value of the sorted numbers.",
+   152→    minArgs: 1,
+   153→    maxArgs: 1,
+   154→    scope: "aggregate",
+   155→    argType: "number",
+   156→    returns: "number",
+   157→    category: "aggregate",
+   158→    example: "MEDIAN([Sales])",
+   159→  }),
+   160→  STDEV: def({
+   161→    name: "STDEV",
+   162→    signature: "STDEV(expr)",
+   163→    description: "Sample standard deviation (n−1).",
+   164→    minArgs: 1,
+   165→    maxArgs: 1,
+   166→    scope: "aggregate",
+   167→    argType: "number",
+   168→    returns: "number",
+   169→    category: "aggregate",
+   170→    example: "STDEV([Sales])",
+   171→  }),
+   172→  STDEVP: def({
+   173→    name: "STDEVP",
+   174→    signature: "STDEVP(expr)",
+   175→    description: "Population standard deviation (n).",
+   176→    minArgs: 1,
+   177→    maxArgs: 1,
+   178→    scope: "aggregate",
+   179→    argType: "number",
+   180→    returns: "number",
+   181→    category: "aggregate",
+   182→    example: "STDEVP([Sales])",
+   183→  }),
+   184→  VAR: def({
+   185→    name: "VAR",
+   186→    signature: "VAR(expr)",
+   187→    description: "Sample variance (n−1).",
+   188→    minArgs: 1,
+   189→    maxArgs: 1,
+   190→    scope: "aggregate",
+   191→    argType: "number",
+   192→    returns: "number",
+   193→    category: "aggregate",
+   194→    example: "VAR([Sales])",
+   195→  }),
+   196→  VARP: def({
+   197→    name: "VARP",
+   198→    signature: "VARP(expr)",
+   199→    description: "Population variance (n).",
+   200→    minArgs: 1,
+   201→    maxArgs: 1,
+   202→    scope: "aggregate",
+   203→    argType: "number",
+   204→    returns: "number",
+   205→    category: "aggregate",
+   206→    example: "VARP([Sales])",
+   207→  }),
+   208→  PERCENTILE: def({
+   209→    name: "PERCENTILE",
+   210→    signature: "PERCENTILE(expr, p)",
+   211→    description: "The p-th percentile (p between 0 and 1).",
+   212→    minArgs: 2,
+   213→    maxArgs: 2,
+   214→    scope: "aggregate",
+   215→    argType: "number",
+   216→    returns: "number",
+   217→    category: "aggregate",
+   218→    example: "PERCENTILE([Sales], 0.9)",
+   219→  }),
+   220→  FIRST: def({
+   221→    name: "FIRST",
+   222→    signature: "FIRST(expr)",
+   223→    description: "The first non-null value of the window.",
+   224→    minArgs: 1,
+   225→    maxArgs: 1,
+   226→    scope: "aggregate",
+   227→    argType: "any",
+   228→    returns: "unknown",
+   229→    category: "aggregate",
+   230→    example: "FIRST([Region])",
+   231→  }),
+   232→  LAST: def({
+   233→    name: "LAST",
+   234→    signature: "LAST(expr)",
+   235→    description: "The last non-null value of the window.",
+   236→    minArgs: 1,
+   237→    maxArgs: 1,
+   238→    scope: "aggregate",
+   239→    argType: "any",
+   240→    returns: "unknown",
+   241→    category: "aggregate",
+   242→    example: "LAST([Region])",
+   243→  }),
+   244→
+   245→  /* ---- math ---- */
+   246→  ABS: def({
+   247→    name: "ABS",
+   248→    signature: "ABS(x)",
+   249→    description: "Absolute value.",
+   250→    minArgs: 1,
+   251→    maxArgs: 1,
+   252→    scope: "both",
+   253→    argType: "number",
+   254→    returns: "number",
+   255→    category: "math",
+   256→    example: "ABS([Profit] - [Sales])",
+   257→    scalar: (a) => {
+   258→      const x = toNumber(a[0]);
+   259→      return x === null ? null : Math.abs(x);
+   260→    },
+   261→  }),
+   262→  ROUND: def({
+   263→    name: "ROUND",
+   264→    signature: "ROUND(x, decimals)",
+   265→    description: "Round to the given number of decimals (default 0).",
+   266→    minArgs: 1,
+   267→    maxArgs: 2,
+   268→    scope: "both",
+   269→    argType: "number",
+   270→    returns: "number",
+   271→    category: "math",
+   272→    example: "ROUND(SUM(Sales), 2)",
+   273→    scalar: (a) => {
+   274→      const x = toNumber(a[0]);
+   275→      const d = a.length > 1 ? toNumber(a[1]) ?? 0 : 0;
+   276→      if (x === null) return null;
+   277→      const factor = Math.pow(10, Math.max(-6, Math.min(10, d)));
+   278→      return Math.round(x * factor) / factor;
+   279→    },
+   280→  }),
+   281→  FLOOR: def({
+   282→    name: "FLOOR",
+   283→    signature: "FLOOR(x)",
+   284→    description: "Round down to the nearest integer.",
+   285→    minArgs: 1,
+   286→    maxArgs: 1,
+   287→    scope: "both",
+   288→    argType: "number",
+   289→    returns: "number",
+   290→    category: "math",
+   291→    example: "FLOOR([Price] / 10) * 10",
+   292→    scalar: (a) => {
+   293→      const x = toNumber(a[0]);
+   294→      return x === null ? null : Math.floor(x);
+   295→    },
+   296→  }),
+   297→  CEIL: def({
+   298→    name: "CEIL",
+   299→    signature: "CEIL(x)",
+   300→    description: "Round up to the nearest integer.",
+   301→    minArgs: 1,
+   302→    maxArgs: 1,
+   303→    scope: "both",
+   304→    argType: "number",
+   305→    returns: "number",
+   306→    category: "math",
+   307→    example: "CEIL([Units] / 12)",
+   308→    scalar: (a) => {
+   309→      const x = toNumber(a[0]);
+   310→      return x === null ? null : Math.ceil(x);
+   311→    },
+   312→  }),
+   313→  SQRT: def({
+   314→    name: "SQRT",
+   315→    signature: "SQRT(x)",
+   316→    description: "Square root of a non-negative number.",
+   317→    minArgs: 1,
+   318→    maxArgs: 1,
+   319→    scope: "both",
+   320→    argType: "number",
+   321→    returns: "number",
+   322→    category: "math",
+   323→    example: "SQRT(SUM(Sales))",
+   324→    scalar: (a) => {
+   325→      const x = toNumber(a[0]);
+   326→      return x === null || x < 0 ? null : Math.sqrt(x);
+   327→    },
+   328→  }),
+   329→  POWER: def({
+   330→    name: "POWER",
+   331→    signature: "POWER(x, y)",
+   332→    description: "x raised to the power y.",
+   333→    minArgs: 2,
+   334→    maxArgs: 2,
+   335→    scope: "both",
+   336→    argType: "number",
+   337→    returns: "number",
+   338→    category: "math",
+   339→    example: "POWER(SUM(Sales), 2)",
+   340→    scalar: (a) => {
+   341→      const x = toNumber(a[0]);
+   342→      const y = toNumber(a[1]);
+   343→      if (x === null || y === null) return null;
+   344→      const r = Math.pow(x, y);
+   345→      return Number.isFinite(r) ? r : null;
+   346→    },
+   347→  }),
+   348→  EXP: def({
+   349→    name: "EXP",
+   350→    signature: "EXP(x)",
+   351→    description: "e raised to the power x.",
+   352→    minArgs: 1,
+   353→    maxArgs: 1,
+   354→    scope: "both",
+   355→    argType: "number",
+   356→    returns: "number",
+   357→    category: "math",
+   358→    example: "EXP([Growth])",
+   359→    scalar: (a) => {
+   360→      const x = toNumber(a[0]);
+   361→      return x === null ? null : Math.exp(x);
+   362→    },
+   363→  }),
+   364→  LN: def({
+   365→    name: "LN",
+   366→    signature: "LN(x)",
+   367→    description: "Natural logarithm of a positive number.",
+   368→    minArgs: 1,
+   369→    maxArgs: 1,
+   370→    scope: "both",
+   371→    argType: "number",
+   372→    returns: "number",
+   373→    category: "math",
+   374→    example: "LN([Ratio])",
+   375→    scalar: (a) => {
+   376→      const x = toNumber(a[0]);
+   377→      return x === null || x <= 0 ? null : Math.log(x);
+   378→    },
+   379→  }),
+   380→  LOG: def({
+   381→    name: "LOG",
+   382→    signature: "LOG(x, base)",
+   383→    description: "Logarithm in the given base (default 10).",
+   384→    minArgs: 1,
+   385→    maxArgs: 2,
+   386→    scope: "both",
+   387→    argType: "number",
+   388→    returns: "number",
+   389→    category: "math",
+   390→    example: "LOG(SUM(Sales), 10)",
+   391→    scalar: (a) => {
+   392→      const x = toNumber(a[0]);
+   393→      const base = a.length > 1 ? toNumber(a[1]) ?? 10 : 10;
+   394→      if (x === null || x <= 0 || base <= 0 || base === 1) return null;
+   395→      return Math.log(x) / Math.log(base);
+   396→    },
+   397→  }),
+   398→  SIGN: def({
+   399→    name: "SIGN",
+   400→    signature: "SIGN(x)",
+   401→    description: "−1, 0 or +1 — which side of zero x sits on.",
+   402→    minArgs: 1,
+   403→    maxArgs: 1,
+   404→    scope: "both",
+   405→    argType: "number",
+   406→    returns: "number",
+   407→    category: "math",
+   408→    example: "SIGN([Profit])",
+   409→    scalar: (a) => {
+   410→      const x = toNumber(a[0]);
+   411→      return x === null ? null : Math.sign(x);
+   412→    },
+   413→  }),
+   414→
+   415→  /* ---- logical ---- */
+   416→  IF: def({
+   417→    name: "IF",
+   418→    signature: "IF(test, then, else)",
+   419→    description: "then when test is true, else otherwise.",
+   420→    minArgs: 3,
+   421→    maxArgs: 3,
+   422→    scope: "both",
+   423→    argType: "any",
+   424→    returns: "unknown",
+   425→    category: "logical",
+   426→    example: "IF(SUM(Profit) > 0, 'good', 'poor')",
+   427→    scalar: (a) => (a[0] === true ? (a[1] ?? null) : (a[2] ?? null)),
+   428→  }),
+   429→  IIF: def({
+   430→    name: "IIF",
+   431→    signature: "IIF(test, then, else)",
+   432→    description: "The same three-way choice, spelled the classic way.",
+   433→    minArgs: 3,
+   434→    maxArgs: 3,
+   435→    scope: "both",
+   436→    argType: "any",
+   437→    returns: "unknown",
+   438→    category: "logical",
+   439→    example: "IIF([Sales] > 100, 'large', 'small')",
+   440→    scalar: (a) => (a[0] === true ? (a[1] ?? null) : (a[2] ?? null)),
+   441→  }),
+   442→  IFNULL: def({
+   443→    name: "IFNULL",
+   444→    signature: "IFNULL(expr, replacement)",
+   445→    description: "expr unless it is null, replacement otherwise.",
+   446→    minArgs: 2,
+   447→    maxArgs: 2,
+   448→    scope: "both",
+   449→    argType: "any",
+   450→    returns: "unknown",
+   451→    category: "logical",
+   452→    example: "IFNULL([Discount], 0)",
+   453→    scalar: (a) => (a[0] === null || a[0] === undefined ? (a[1] ?? null) : a[0]),
+   454→  }),
+   455→  ZN: def({
+   456→    name: "ZN",
+   457→    signature: "ZN(expr)",
+   458→    description: "The number, or 0 when it is null.",
+   459→    minArgs: 1,
+   460→    maxArgs: 1,
+   461→    scope: "both",
+   462→    argType: "number",
+   463→    returns: "number",
+   464→    category: "logical",
+   465→    example: "ZN([Discount]) * 100",
+   466→    scalar: (a) => toNumber(a[0]) ?? 0,
+   467→  }),
+   468→  ISNULL: def({
+   469→    name: "ISNULL",
+   470→    signature: "ISNULL(expr)",
+   471→    description: "True when the value is null.",
+   472→    minArgs: 1,
+   473→    maxArgs: 1,
+   474→    scope: "both",
+   475→    argType: "any",
+   476→    returns: "boolean",
+   477→    category: "logical",
+   478→    example: "ISNULL([Discount])",
+   479→    scalar: (a) => a[0] === null || a[0] === undefined,
+   480→  }),
+   481→  COALESCE: def({
+   482→    name: "COALESCE",
+   483→    signature: "COALESCE(expr, …)",
+   484→    description: "The first argument that is not null.",
+   485→    minArgs: 1,
+   486→    maxArgs: Infinity,
+   487→    scope: "both",
+   488→    argType: "any",
+   489→    returns: "unknown",
+   490→    category: "logical",
+   491→    example: "COALESCE([Profit], [Margin], 0)",
+   492→    scalar: (a) => {
+   493→      for (const v of a) {
+   494→        if (v !== null && v !== undefined) return v;
+   495→      }
+   496→      return null;
+   497→    },
+   498→  }),
+   499→
+   500→  /* ---- text ---- */
+   501→  STR: def({
+   502→    name: "STR",
+   503→    signature: "STR(expr)",
+   504→    description: "Any value, rendered as text.",
+   505→    minArgs: 1,
+   506→    maxArgs: 1,
+   507→    scope: "both",
+   508→    argType: "any",
+   509→    returns: "text",
+   510→    category: "text",
+   511→    example: "STR([Region]) + ' zone'",
+   512→    scalar: (a) => {
+   513→      const text = toText(a[0]);
+   514→      return text === null ? null : text;
+   515→    },
+   516→  }),
+   517→  NUM: def({
+   518→    name: "NUM",
+   519→    signature: "NUM(text)",
+   520→    description: "Parses text as a number (null when it cannot).",
+   521→    minArgs: 1,
+   522→    maxArgs: 1,
+   523→    scope: "both",
+   524→    argType: "text",
+   525→    returns: "number",
+   526→    category: "text",
+   527→    example: "NUM([Postal Code])",
+   528→    scalar: (a) => {
+   529→      const text = toText(a[0]);
+   530→      if (text === null) return null;
+   531→      const n = Number(text.replace(/[,](?=\d{3}\b)/g, "").replace(/[$€£₹]/g, "").replace(/,/g, "."));
+   532→      return Number.isFinite(n) ? n : null;
+   533→    },
+   534→  }),
+   535→  LEN: def({
+   536→    name: "LEN",
+   537→    signature: "LEN(text)",
+   538→    description: "Character count of the text.",
+   539→    minArgs: 1,
+   540→    maxArgs: 1,
+   541→    scope: "both",
+   542→    argType: "text",
+   543→    returns: "number",
+   544→    category: "text",
+   545→    example: "LEN([Product])",
+   546→    scalar: (a) => {
+   547→      const text = toText(a[0]);
+   548→      return text === null ? null : text.length;
+   549→    },
+   550→  }),
+   551→  UPPER: def({
+   552→    name: "UPPER",
+   553→    signature: "UPPER(text)",
+   554→    description: "Upper-cased text.",
+   555→    minArgs: 1,
+   556→    maxArgs: 1,
+   557→    scope: "both",
+   558→    argType: "text",
+   559→    returns: "text",
+   560→    category: "text",
+   561→    example: "UPPER([Region])",
+   562→    scalar: (a) => {
+   563→      const text = toText(a[0]);
+   564→      return text === null ? null : text.toUpperCase();
+   565→    },
+   566→  }),
+   567→  LOWER: def({
+   568→    name: "LOWER",
+   569→    signature: "LOWER(text)",
+   570→    description: "Lower-cased text.",
+   571→    minArgs: 1,
+   572→    maxArgs: 1,
+   573→    scope: "both",
+   574→    argType: "text",
+   575→    returns: "text",
+   576→    category: "text",
+   577→    example: "LOWER([Region])",
+   578→    scalar: (a) => {
+   579→      const text = toText(a[0]);
+   580→      return text === null ? null : text.toLowerCase();
+   581→    },
+   582→  }),
+   583→  TRIM: def({
+   584→    name: "TRIM",
+   585→    signature: "TRIM(text)",
+   586→    description: "Text with leading and trailing space removed.",
+   587→    minArgs: 1,
+   588→    maxArgs: 1,
+   589→    scope: "both",
+   590→    argType: "text",
+   591→    returns: "text",
+   592→    category: "text",
+   593→    example: "TRIM([Customer])",
+   594→    scalar: (a) => {
+   595→      const text = toText(a[0]);
+   596→      return text === null ? null : text.trim();
+   597→    },
+   598→  }),
+   599→  CONCAT: def({
+   600→    name: "CONCAT",
+   601→    signature: "CONCAT(a, b, …)",
+   602→    description: "Joins values as text.",
+   603→    minArgs: 2,
+   604→    maxArgs: Infinity,
+   605→    scope: "both",
+   606→    argType: "any",
+   607→    returns: "text",
+   608→    category: "text",
+   609→    example: "CONCAT([City], ', ', [Country])",
+   610→    scalar: (a) => {
+   611→      let out = "";
+   612→      for (const v of a) {
+   613→        const text = toText(v);
+   614→        if (text === null) return null;
+   615→        out += text;
+   616→      }
+   617→      return out;
+   618→    },
+   619→  }),
+   620→  LEFT: def({
+   621→    name: "LEFT",
+   622→    signature: "LEFT(text, n)",
+   623→    description: "The first n characters.",
+   624→    minArgs: 2,
+   625→    maxArgs: 2,
+   626→    scope: "both",
+   627→    argType: "text",
+   628→    returns: "text",
+   629→    category: "text",
+   630→    example: "LEFT([Order ID], 3)",
+   631→    scalar: (a) => {
+   632→      const text = toText(a[0]);
+   633→      const n = toNumber(a[1]);
+   634→      if (text === null || n === null) return null;
+   635→      return text.slice(0, Math.max(0, Math.floor(n)));
+   636→    },
+   637→  }),
+   638→  RIGHT: def({
+   639→    name: "RIGHT",
+   640→    signature: "RIGHT(text, n)",
+   641→    description: "The last n characters.",
+   642→    minArgs: 2,
+   643→    maxArgs: 2,
+   644→    scope: "both",
+   645→    argType: "text",
+   646→    returns: "text",
+   647→    category: "text",
+   648→    example: "RIGHT([Order ID], 4)",
+   649→    scalar: (a) => {
+   650→      const text = toText(a[0]);
+   651→      const n = toNumber(a[1]);
+   652→      if (text === null || n === null) return null;
+   653→      const k = Math.max(0, Math.floor(n));
+   654→      return k === 0 ? "" : text.slice(-k);
+   655→    },
+   656→  }),
+   657→  MID: def({
+   658→    name: "MID",
+   659→    signature: "MID(text, start, length)",
+   660→    description: "Characters from start (1-based), length long.",
+   661→    minArgs: 2,
+   662→    maxArgs: 3,
+   663→    scope: "both",
+   664→    argType: "text",
+   665→    returns: "text",
+   666→    category: "text",
+   667→    example: "MID([Order ID], 2, 3)",
+   668→    scalar: (a) => {
+   669→      const text = toText(a[0]);
+   670→      const start = toNumber(a[1]);
+   671→      if (text === null || start === null) return null;
+   672→      const from = Math.max(0, Math.floor(start) - 1);
+   673→      const len = a.length > 2 ? toNumber(a[2]) : undefined;
+   674→      return text.substr(from, len === null || len === undefined ? undefined : Math.max(0, Math.floor(len)));
+   675→    },
+   676→  }),
+   677→  REPLACE: def({
+   678→    name: "REPLACE",
+   679→    signature: "REPLACE(text, find, with)",
+   680→    description: "Every occurrence of find replaced.",
+   681→    minArgs: 3,
+   682→    maxArgs: 3,
+   683→    scope: "both",
+   684→    argType: "text",
+   685→    returns: "text",
+   686→    category: "text",
+   687→    example: "REPLACE([Region], 'East', 'E')",
+   688→    scalar: (a) => {
+   689→      const text = toText(a[0]);
+   690→      const find = toText(a[1]);
+   691→      const withText = toText(a[2]);
+   692→      if (text === null || find === null || withText === null) return null;
+   693→      if (find === "") return text;
+   694→      return text.split(find).join(withText);
+   695→    },
+   696→  }),
+   697→  SPLIT: def({
+   698→    name: "SPLIT",
+   699→    signature: "SPLIT(text, delimiter, index)",
+   700→    description: "The index-th piece (1-based) of the split.",
+   701→    minArgs: 3,
+   702→    maxArgs: 3,
+   703→    scope: "both",
+   704→    argType: "text",
+   705→    returns: "text",
+   706→    category: "text",
+   707→    example: "SPLIT([Email], '@', 2)",
+   708→    scalar: (a) => {
+   709→      const text = toText(a[0]);
+   710→      const delimiter = toText(a[1]);
+   711→      const index = toNumber(a[2]);
+   712→      if (text === null || delimiter === null || index === null) return null;
+   713→      return splitPart(text, delimiter, Math.max(1, Math.floor(index)) - 1);
+   714→    },
+   715→  }),
+   716→  CONTAINS: def({
+   717→    name: "CONTAINS",
+   718→    signature: "CONTAINS(text, find)",
+   719→    description: "True when text contains find.",
+   720→    minArgs: 2,
+   721→    maxArgs: 2,
+   722→    scope: "both",
+   723→    argType: "text",
+   724→    returns: "boolean",
+   725→    category: "text",
+   726→    example: "CONTAINS([Product], 'Pro')",
+   727→    scalar: (a) => {
+   728→      const text = toText(a[0]);
+   729→      const find = toText(a[1]);
+   730→      if (text === null || find === null) return null;
+   731→      return text.includes(find);
+   732→    },
+   733→  }),
+   734→  STARTSWITH: def({
+   735→    name: "STARTSWITH",
+   736→    signature: "STARTSWITH(text, prefix)",
+   737→    description: "True when text begins with prefix.",
+   738→    minArgs: 2,
+   739→    maxArgs: 2,
+   740→    scope: "both",
+   741→    argType: "text",
+   742→    returns: "boolean",
+   743→    category: "text",
+   744→    example: "STARTSWITH([Order ID], '2025')",
+   745→    scalar: (a) => {
+   746→      const text = toText(a[0]);
+   747→      const prefix = toText(a[1]);
+   748→      if (text === null || prefix === null) return null;
+   749→      return text.startsWith(prefix);
+   750→    },
+   751→  }),
+   752→  ENDSWITH: def({
+   753→    name: "ENDSWITH",
+   754→    signature: "ENDSWITH(text, suffix)",
+   755→    description: "True when text ends with suffix.",
+   756→    minArgs: 2,
+   757→    maxArgs: 2,
+   758→    scope: "both",
+   759→    argType: "text",
+   760→    returns: "boolean",
+   761→    category: "text",
+   762→    example: "ENDSWITH([Email], '.com')",
+   763→    scalar: (a) => {
+   764→      const text = toText(a[0]);
+   765→      const suffix = toText(a[1]);
+   766→      if (text === null || suffix === null) return null;
+   767→      return text.endsWith(suffix);
+   768→    },
+   769→  }),
+   770→
+   771→  /* ---- date parts ---- */
+   772→  YEAR: def({
+   773→    name: "YEAR",
+   774→    signature: "YEAR(date)",
+   775→    description: "The year as a number.",
+   776→    minArgs: 1,
+   777→    maxArgs: 1,
+   778→    scope: "both",
+   779→    argType: "text",
+   780→    returns: "number",
+   781→    category: "date",
+   782→    example: "YEAR([Order Date])",
+   783→    scalar: (a) => {
+   784→      const d = toDate(a[0]);
+   785→      return d === null ? null : d.getFullYear();
+   786→    },
+   787→  }),
+   788→  MONTH: def({
+   789→    name: "MONTH",
+   790→    signature: "MONTH(date)",
+   791→    description: "The month as a number (1–12).",
+   792→    minArgs: 1,
+   793→    maxArgs: 1,
+   794→    scope: "both",
+   795→    argType: "text",
+   796→    returns: "number",
+   797→    category: "date",
+   798→    example: "MONTH([Order Date])",
+   799→    scalar: (a) => {
+   800→      const d = toDate(a[0]);
+   801→      return d === null ? null : d.getMonth() + 1;
+   802→    },
+   803→  }),
+   804→  DAY: def({
+   805→    name: "DAY",
+   806→    signature: "DAY(date)",
+   807→    description: "The day of the month (1–31).",
+   808→    minArgs: 1,
+   809→    maxArgs: 1,
+   810→    scope: "both",
+   811→    argType: "text",
+   812→    returns: "number",
+   813→    category: "date",
+   814→    example: "DAY([Order Date])",
+   815→    scalar: (a) => {
+   816→      const d = toDate(a[0]);
+   817→      return d === null ? null : d.getDate();
+   818→    },
+   819→  }),
+   820→  QUARTER: def({
+   821→    name: "QUARTER",
+   822→    signature: "QUARTER(date)",
+   823→    description: "The quarter as a number (1–4).",
+   824→    minArgs: 1,
+   825→    maxArgs: 1,
+   826→    scope: "both",
+   827→    argType: "text",
+   828→    returns: "number",
+   829→    category: "date",
+   830→    example: "QUARTER([Order Date])",
+   831→    scalar: (a) => {
+   832→      const d = toDate(a[0]);
+   833→      return d === null ? null : Math.floor(d.getMonth() / 3) + 1;
+   834→    },
+   835→  }),
+   836→  WEEKDAY: def({
+   837→    name: "WEEKDAY",
+   838→    signature: "WEEKDAY(date)",
+   839→    description: "Day of the week (1 = Monday … 7 = Sunday).",
+   840→    minArgs: 1,
+   841→    maxArgs: 1,
+   842→    scope: "both",
+   843→    argType: "text",
+   844→    returns: "number",
+   845→    category: "date",
+   846→    example: "WEEKDAY([Order Date])",
+   847→    scalar: (a) => {
+   848→      const d = toDate(a[0]);
+   849→      return d === null ? null : ((d.getDay() + 6) % 7) + 1;
+   850→    },
+   851→  }),
+   852→  MONTHNAME: def({
+   853→    name: "MONTHNAME",
+   854→    signature: "MONTHNAME(date)",
+   855→    description: "The month's name — 'Jan', 'Feb'…",
+   856→    minArgs: 1,
+   857→    maxArgs: 1,
+   858→    scope: "both",
+   859→    argType: "text",
+   860→    returns: "text",
+   861→    category: "date",
+   862→    example: "MONTHNAME([Order Date])",
+   863→    scalar: (a) => {
+   864→      const d = toDate(a[0]);
+   865→      if (d === null) return null;
+   866→      const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+   867→      return names[d.getMonth()];
+   868→    },
+   869→  }),
+   870→  WEEKNUM: def({
+   871→    name: "WEEKNUM",
+   872→    signature: "WEEKNUM(date)",
+   873→    description: "ISO week-of-year (1–53).",
+   874→    minArgs: 1,
+   875→    maxArgs: 1,
+   876→    scope: "both",
+   877→    argType: "text",
+   878→    returns: "number",
+   879→    category: "date",
+   880→    example: "WEEKNUM([Order Date])",
+   881→    scalar: (a) => {
+   882→      const d = toDate(a[0]);
+   883→      if (d === null) return null;
+   884→      const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+   885→      // ISO weekday of Jan 4 is always in week 1.
+   886→      const jan4 = new Date(d.getFullYear(), 0, 4);
+   887→      const jan4Weekday = (jan4.getDay() + 6) % 7; // 0 = Monday
+   888→      const week1Monday = new Date(jan4.getFullYear(), 0, 4 - jan4Weekday);
+   889→      const weeks = Math.floor((target.getTime() - week1Monday.getTime()) / (7 * 86400000));
+   890→      return weeks + 1;
+   891→    },
+   892→  }),
+   893→};
+   894→
+   895→/** Aliases the editor and validator also accept. */
+   896→export const FUNCTION_ALIASES: Record<string, string> = {
+   897→  COUNT_DISTINCT: "COUNTD",
+   898→  COUNTDISTINCT: "COUNTD",
+   899→  STDDEV: "STDEV",
+   900→  STDEVS: "STDEV",
+   901→  STDDEVP: "STDEVP",
+   902→  VARIANCE: "VAR",
+   903→  VARIANCES: "VAR",
+   904→  VARIANCEP: "VARP",
+   905→  SUBSTR: "MID",
+   906→  SUBSTRING: "MID",
+   907→  INT: "FLOOR",
+   908→  CEILING: "CEIL",
+   909→  PI: "PI", // resolved below with a constant impl
+   910→};
+   911→/** Constant pseudo-functions. */
+   912→FORMULA_FUNCTIONS.PI = def({
+   913→  name: "PI",
+   914→  signature: "PI()",
+   915→  description: "π, the circle constant.",
+   916→  minArgs: 0,
+   917→  maxArgs: 0,
+   918→  scope: "both",
+   919→  argType: "any",
+   920→  returns: "number",
+   921→  category: "math",
+   922→  example: "PI() * [Radius]",
+   923→  scalar: () => Math.PI,
+   924→});
+   925→
+   926→/** Look a function up (aliases resolved). */
+   927→export function lookupFunction(name: string): FormulaFunction | null {
+   928→  const canonical = name.toUpperCase();
+   929→  const direct = FORMULA_FUNCTIONS[canonical];
+   930→  if (direct) return direct;
+   931→  const alias = FUNCTION_ALIASES[canonical];
+   932→  if (alias) return FORMULA_FUNCTIONS[alias] ?? null;
+   933→  return null;
+   934→}
+   935→
+   936→/** Functions whose call folds its argument per-row over the window. */
+   937→export function isAggregateFunction(name: string): boolean {
+   938→  const fn = lookupFunction(name);
+   939→  return fn !== null && fn.scope === "aggregate";
+   940→}
+   941→
+   942→/** The suggestion catalogue, sorted by category then name. */
+   943→export function functionCatalogue(): FormulaFunction[] {
+   944→  return Object.values(FORMULA_FUNCTIONS).sort(
+   945→    (a, b) =>
+   946→      a.category.localeCompare(b.category) || a.name.localeCompare(b.name),
+   947→  );
+   948→}
+   949→

@@ -1,0 +1,820 @@
+     1→"use client";
+     2→
+     3→/**
+     4→ * ATELIER — THE ANALYST STORE (phase 9)
+     5→ *
+     6→ * The conversational pipeline's conductor. Every question travels the
+     7→ * same grounded path: the model (or the offline router) translates it
+     8→ * into a structured plan; the deterministic engine executes that plan
+     9→ * against the filtered rows on-device; the model (or the template
+    10→ * fallback) then phrases the computed facts. The store also owns the
+    11→ * board actions: adding the chart it built, applying critique
+    12→ * suggestions, generating the management board, pinning an executive
+    13→ * summary card.
+    14→ *
+    15→ * AI never computes. It plans with column NAMES and phrases computed
+    16→ * FACTS. If it is unreachable, the offline brain answers in its place
+    17→ * with the same honesty.
+    18→ */
+    19→
+    20→import { create } from "zustand";
+    21→import { toast } from "sonner";
+    22→
+    23→import { resolveDataset } from "@/engines/data";
+    24→import { effectiveFilters, describeFilter, liveFilterActive } from "@/engines/viz/filters";
+    25→import { executePlan, executeChart } from "@/engines/assistant/execute";
+    26→import { discoverInsights, executiveFacts } from "@/engines/assistant/insights";
+    27→import {
+    28→  fallbackPlan,
+    29→  fallbackExplain,
+    30→  fallbackCritique,
+    31→  sanitizeCritique,
+    32→} from "@/engines/assistant/fallback";
+    33→import type { ExecutedChart } from "@/engines/assistant/types";
+    34→import { useEditorStore } from "./use-editor-store";
+    35→import { useDesignStore } from "./use-design-store";
+    36→import type {
+    37→  AssistantExplainDto,
+    38→  AssistantExplainRequest,
+    39→  AssistantExplainResponse,
+    40→  AssistantFactDto,
+    41→  AssistantPlanDto,
+    42→  AssistantPlanRequest,
+    43→  AssistantPlanResponse,
+    44→  CritiqueRequest,
+    45→  CritiqueResponse,
+    46→  CritiqueSuggestionDto,
+    47→  SuggestionAction,
+    48→} from "@/lib/ai/types";
+    49→import type { CanvasNode, MetricBinding } from "@/engines/editor/types";
+    50→
+    51→/* ------------------------------------------------------------------ *
+    52→ * Messages
+    53→ * ------------------------------------------------------------------ */
+    54→
+    55→export interface ChatUserMessage {
+    56→  id: string;
+    57→  role: "user";
+    58→  at: number;
+    59→  text: string;
+    60→}
+    61→
+    62→export interface ChatAnalystMessage {
+    63→  id: string;
+    64→  role: "analyst";
+    65→  at: number;
+    66→  question: string;
+    67→  intent: string;
+    68→  headline: string;
+    69→  paragraphs: string[];
+    70→  bullets: string[];
+    71→  facts: AssistantFactDto[];
+    72→  chart: ExecutedChart | null;
+    73→  followUps: string[];
+    74→  /** offer the deterministic board generator (management board asks) */
+    75→  offerGenerate: boolean;
+    76→  /** offer pinning the executive summary as an insight card */
+    77→  offerSummaryCard: boolean;
+    78→  provenance: { datasetName: string; rowCount: number; filters: number };
+    79→  /** true when the language model phrased the prose */
+    80→  phrasedByAi: boolean;
+    81→  /** node id once the chart was placed on the board */
+    82→  addedNodeId: string | null;
+    83→  /** critique suggestions attached to this message */
+    84→  suggestions: CritiqueSuggestionDto[];
+    85→  appliedSuggestionIds: string[];
+    86→  /** repairs the executor reported */
+    87→  notes: string[];
+    88→}
+    89→
+    90→export type AssistantChatMessage = ChatUserMessage | ChatAnalystMessage;
+    91→
+    92→type BusyStage = "planning" | "computing" | "explaining";
+    93→
+    94→interface AssistantState {
+    95→  messages: AssistantChatMessage[];
+    96→  busy: { active: boolean; stage: BusyStage; label: string };
+    97→  /** ask a question in natural language — the full grounded pipeline */
+    98→  ask: (question: string) => Promise<void>;
+    99→  /** place the message's chart on the board as a live, editable node */
+   100→  addChartToBoard: (messageId: string) => void;
+   101→  /** run the deterministic board generator (management board asks) */
+   102→  generateBoard: () => void;
+   103→  /** automatic insight discovery on the active dataset */
+   104→  runInsights: () => Promise<void>;
+   105→  /** the executive summary of the active dataset */
+   106→  runSummary: () => Promise<void>;
+   107→  /** pin an executive summary message as an insight card on the board */
+   108→  addSummaryCard: (messageId: string) => void;
+   109→  /** read the board and propose deterministic improvements */
+   110→  runCritique: () => Promise<void>;
+   111→  /** apply one improvement suggestion (deterministic action) */
+   112→  applySuggestion: (messageId: string, suggestionId: string) => void;
+   113→  /** apply every suggestion of a message — the automatic redesign */
+   114→  applyAllSuggestions: (messageId: string) => void;
+   115→  /** start a fresh conversation */
+   116→  clear: () => void;
+   117→}
+   118→
+   119→/* ------------------------------------------------------------------ *
+   120→ * Helpers
+   121→ * ------------------------------------------------------------------ */
+   122→
+   123→let messageCounter = 0;
+   124→function newMessageId(): string {
+   125→  messageCounter += 1;
+   126→  return `msg-${Date.now().toString(36)}-${messageCounter}`;
+   127→}
+   128→
+   129→const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+   130→
+   131→async function postJson<T>(url: string, body: unknown, timeoutMs = 15_000): Promise<T> {
+   132→  const controller = new AbortController();
+   133→  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+   134→  try {
+   135→    const res = await fetch(url, {
+   136→      method: "POST",
+   137→      headers: { "Content-Type": "application/json" },
+   138→      body: JSON.stringify(body),
+   139→      signal: controller.signal,
+   140→    });
+   141→    if (!res.ok) throw new Error(`${url} returned ${res.status}`);
+   142→    return (await res.json()) as T;
+   143→  } finally {
+   144→    clearTimeout(timeout);
+   145→  }
+   146→}
+   147→
+   148→/** The active dataset, resolved through the editor store. */
+   149→function activeDataset(): DatasetRecordLike | null {
+   150→  const editor = useEditorStore.getState();
+   151→  return editor.datasets.find((d) => d.id === editor.activeDatasetId) ?? editor.datasets[0] ?? null;
+   152→}
+   153→
+   154→type DatasetRecordLike = ReturnType<typeof useEditorStore.getState>["datasets"][number];
+   155→
+   156→/** The dashboard's live filter context for the current page. */
+   157→function liveRowFilters() {
+   158→  const editor = useEditorStore.getState();
+   159→  const design = useDesignStore.getState();
+   160→  return effectiveFilters(editor.dashboard, design.filterState, design.activePage);
+   161→}
+   162→
+   163→/** Human descriptions of the active live filters (schema context, no data). */
+   164→function liveFilterDescriptions(): string[] {
+   165→  const design = useDesignStore.getState();
+   166→  return Object.values(design.filterState)
+   167→    .filter((live) => liveFilterActive(live))
+   168→    .map((live) => describeFilter(live))
+   169→    .slice(0, 8);
+   170→}
+   171→
+   172→/** Where new board content should land: below the sheet's lowest element. */
+   173→function boardPlacement(kindHeight: number): { x: number; y: number } {
+   174→  const design = useDesignStore.getState();
+   175→  const doc = design.doc;
+   176→  if (!doc) return { x: 48, y: 48 };
+   177→  const nodes = doc.pages[design.activePage]?.nodes ?? [];
+   178→  if (nodes.length === 0) return { x: 48, y: 48 };
+   179→  const maxY = nodes.reduce((acc, n) => Math.max(acc, n.y + (n.hidden ? 0 : n.height)), 0);
+   180→  const y = maxY + 48;
+   181→  // grow the canvas when the new element would fall off the sheet
+   182→  if (y + kindHeight > design.canvas.height) {
+   183→    design.setCanvas({ height: y + kindHeight + 96 });
+   184→  }
+   185→  return { x: 48, y };
+   186→}
+   187→
+   188→/** Place a prepared chart on the board as a live node (undoable, persisted). */
+   189→function placeChart(chart: ExecutedChart, question: string, rationale: string): string | null {
+   190→  const design = useDesignStore.getState();
+   191→  if (!design.doc) return null;
+   192→  const node = design.addElementAt("chart", chart.binding.chartKind, boardPlacement(320));
+   193→  if (!node) return null;
+   194→  design.updateNode(node.id, {
+   195→    binding: chart.binding,
+   196→    title: chart.title,
+   197→    name: chart.title,
+   198→    question,
+   199→    rationale,
+   200→  });
+   201→  return node.id;
+   202→}
+   203→
+   204→/** Place a KPI card bound to a measure on the board. */
+   205→function placeKpi(datasetId: string, measure: string, agg: string): string | null {
+   206→  const design = useDesignStore.getState();
+   207→  if (!design.doc) return null;
+   208→  const editor = useEditorStore.getState();
+   209→  const ds = editor.datasets.find((d) => d.id === datasetId);
+   210→  const report = ds ? resolveDataset(ds).intelligence : null;
+   211→  const dateField = report?.dateColumns[0] ?? null;
+   212→  const dateGrain = report?.dateGrain?.grain ?? "month";
+   213→  const node = design.addElementAt("metric", undefined, boardPlacement(150));
+   214→  if (!node) return null;
+   215→  design.updateNode(node.id, {
+   216→    binding: {
+   217→      datasetId,
+   218→      mode: "measure",
+   219→      field: measure,
+   220→      agg: agg as MetricBinding["agg"],
+   221→      dateField,
+   222→      dateGrain: dateField ? dateGrain : null,
+   223→    } as MetricBinding,
+   224→    title: `Total ${measure}`,
+   225→    name: "KPI card",
+   226→    rationale: "Added by the analyst — the board should state its headline.",
+   227→  });
+   228→  return node.id;
+   229→}
+   230→
+   231→/** Place a filter control bound to a field on the board. */
+   232→function placeFilter(datasetId: string, field: string, style: string | undefined): string | null {
+   233→  const design = useDesignStore.getState();
+   234→  if (!design.doc) return null;
+   235→  const node = design.addElementAt("filter", style ?? "pills", boardPlacement(72));
+   236→  if (!node) return null;
+   237→  design.updateNode(node.id, {
+   238→    binding: { datasetId, field, scope: "all-pages" },
+   239→    title: field,
+   240→    name: "Filter",
+   241→    rationale: "Added by the analyst — let readers answer their own questions.",
+   242→  });
+   243→  return node.id;
+   244→}
+   245→
+   246→/** Apply one critique action — every branch is a deterministic mutation. */
+   247→function applyAction(action: SuggestionAction): boolean {
+   248→  const editor = useEditorStore.getState();
+   249→  const ds = activeDataset();
+   250→  if (!ds) {
+   251→    toast.error("No dataset is available for this improvement.");
+   252→    return false;
+   253→  }
+   254→  switch (action.type) {
+   255→    case "add-chart": {
+   256→      const filters = liveRowFilters();
+   257→      const chart = executeChart(ds, action.chart, filters);
+   258→      if (!chart) {
+   259→        toast.error("That chart could not be built from this dataset.");
+   260→        return false;
+   261→      }
+   262→      return placeChart(chart, "Suggested by the analyst", action.reason) !== null;
+   263→    }
+   264→    case "add-kpi":
+   265→      return placeKpi(ds.id, action.measure, action.agg ?? "sum") !== null;
+   266→    case "add-filter":
+   267→      return placeFilter(ds.id, action.field, action.style) !== null;
+   268→    case "retitle": {
+   269→      const design = useDesignStore.getState();
+   270→      design.setDocMeta({ title: action.title, subtitle: action.subtitle ?? undefined });
+   271→      return true;
+   272→    }
+   273→    case "regenerate":
+   274→      void useEditorStore.getState().generateDashboard();
+   275→      return true;
+   276→    default:
+   277→      return false;
+   278→  }
+   279→}
+   280→
+   281→/* ------------------------------------------------------------------ *
+   282→ * The store
+   283→ * ------------------------------------------------------------------ */
+   284→
+   285→export const useAssistantStore = create<AssistantState>((set, get) => ({
+   286→  messages: [],
+   287→  busy: { active: false, stage: "planning", label: "" },
+   288→
+   289→  ask: async (question) => {
+   290→    const trimmed = question.trim();
+   291→    if (!trimmed || get().busy.active) return;
+   292→
+   293→    const editor = useEditorStore.getState();
+   294→    const datasets = editor.datasets;
+   295→    if (datasets.length === 0) {
+   296→      toast.error("Nothing to study yet", {
+   297→        description: "Import a dataset first — the analyst only reads what the engine has computed.",
+   298→      });
+   299→      return;
+   300→    }
+   301→    const active = datasets.find((d) => d.id === editor.activeDatasetId) ?? datasets[0];
+   302→    const filters = liveRowFilters();
+   303→    const filterDescriptions = liveFilterDescriptions();
+   304→
+   305→    set((s) => ({
+   306→      messages: [
+   307→        ...s.messages,
+   308→        { id: newMessageId(), role: "user", at: Date.now(), text: trimmed } satisfies ChatUserMessage,
+   309→      ],
+   310→      busy: { active: true, stage: "planning", label: "Planning the computation" },
+   311→    }));
+   312→
+   313→    /* 1 — the plan (schema only; the offline router stands in on failure) */
+   314→    const planRequest: AssistantPlanRequest = {
+   315→      question: trimmed,
+   316→      datasets: datasets.slice(0, 6).map((d) => {
+   317→        const resolved = resolveDataset(d);
+   318→        const roles = new Map(resolved.profile.columns.map((c) => [c.name, c.role]));
+   319→        return {
+   320→          id: d.id,
+   321→          name: d.name,
+   322→          rowCount: d.rowCount,
+   323→          isPrimary: d.id === active.id,
+   324→          columns: resolved.columns.slice(0, 40).map((c) => ({
+   325→            name: c.name,
+   326→            type: c.type,
+   327→            role: roles.get(c.name),
+   328→            presentation: c.presentation,
+   329→            distinct: resolved.profile.columns.find((p) => p.name === c.name)?.distinct ?? null,
+   330→          })),
+   331→        };
+   332→      }),
+   333→      activeFilters: filterDescriptions,
+   334→    };
+   335→
+   336→    let plan: AssistantPlanDto;
+   337→    try {
+   338→      const data = await postJson<AssistantPlanResponse>("/api/assistant/plan", planRequest, 16_000);
+   339→      if (!data.plan) throw new Error(data.error ?? "no plan");
+   340→      plan = data.plan;
+   341→    } catch {
+   342→      plan = fallbackPlan(trimmed, active);
+   343→    }
+   344→
+   345→    /* 2 — the board intent is answered by the deterministic generator */
+   346→    if (plan.intent === "board") {
+   347→      set({ busy: { active: false, stage: "planning", label: "" } });
+   348→      set((s) => ({
+   349→        messages: [
+   350→          ...s.messages,
+   351→          {
+   352→            id: newMessageId(),
+   353→            role: "analyst",
+   354→            at: Date.now(),
+   355→            question: trimmed,
+   356→            intent: "board",
+   357→            headline: "A management board, composed deterministically",
+   358→            paragraphs: [
+   359→              `The composer will build the board from “${active.name}”: headline figures first, then the trend, comparisons, composition and a table — every element carrying its own rationale on the sheet.`,
+   360→            ],
+   361→            bullets: [],
+   362→            facts: [],
+   363→            chart: null,
+   364→            followUps: plan.followUps,
+   365→            offerGenerate: true,
+   366→            offerSummaryCard: false,
+   367→            provenance: { datasetName: active.name, rowCount: active.rowCount, filters: filters.length },
+   368→            phrasedByAi: false,
+   369→            addedNodeId: null,
+   370→            suggestions: [],
+   371→            appliedSuggestionIds: [],
+   372→            notes: [],
+   373→          } satisfies ChatAnalystMessage,
+   374→        ],
+   375→      }));
+   376→      return;
+   377→    }
+   378→
+   379→    /* 3 — deterministic execution against the filtered rows */
+   380→    set({ busy: { active: true, stage: "computing", label: "Computing on-device" } });
+   381→    await wait(220);
+   382→    const executed = executePlan(datasets, plan, filters);
+   383→
+   384→    /* 4 — the phrasing (facts only; templates stand in on failure) */
+   385→    set({ busy: { active: true, stage: "explaining", label: "Composing the explanation" } });
+   386→    const targetId = plan.ops.find((op) => op.datasetId)?.datasetId ?? active.id;
+   387→    const target = datasets.find((d) => d.id === targetId) ?? active;
+   388→    let phrasedByAi = false;
+   389→    let explanation: AssistantExplainDto;
+   390→
+   391→    if (executed.facts.length === 0 && !executed.chart) {
+   392→      explanation = {
+   393→        headline: plan.headline,
+   394→        paragraphs: [
+   395→          `The plan could not be answered from “${target.name}” — ${executed.notes[0] ?? "the needed columns are not present in this dataset."} Try the Intelligence panel to see what this dataset can answer.`,
+   396→        ],
+   397→        bullets: [],
+   398→      };
+   399→    } else {
+   400→      try {
+   401→        const request: AssistantExplainRequest = {
+   402→          mode: "answer",
+   403→          question: trimmed,
+   404→          intent: plan.intent,
+   405→          dataset: { name: target.name, rowCount: executed.rowCount || target.rowCount },
+   406→          facts: executed.facts.slice(0, 8),
+   407→        };
+   408→        const data = await postJson<AssistantExplainResponse>("/api/assistant/explain", request, 16_000);
+   409→        if (!data.explanation) throw new Error(data.error ?? "no explanation");
+   410→        explanation = data.explanation;
+   411→        phrasedByAi = true;
+   412→      } catch {
+   413→        explanation = fallbackExplain("answer", trimmed, executed.facts, target.name);
+   414→      }
+   415→    }
+   416→
+   417→    set({ busy: { active: false, stage: "planning", label: "" } });
+   418→    set((s) => ({
+   419→      messages: [
+   420→        ...s.messages,
+   421→        {
+   422→          id: newMessageId(),
+   423→          role: "analyst",
+   424→          at: Date.now(),
+   425→          question: trimmed,
+   426→          intent: plan.intent,
+   427→          headline: explanation.headline,
+   428→          paragraphs: explanation.paragraphs.slice(0, 3),
+   429→          bullets: explanation.bullets.slice(0, 6),
+   430→          facts: executed.facts,
+   431→          chart: executed.chart,
+   432→          followUps: plan.followUps.slice(0, 3),
+   433→          offerGenerate: false,
+   434→          offerSummaryCard: false,
+   435→          provenance: { datasetName: target.name, rowCount: executed.rowCount || target.rowCount, filters: filters.length },
+   436→          phrasedByAi,
+   437→          addedNodeId: null,
+   438→          suggestions: [],
+   439→          appliedSuggestionIds: [],
+   440→          notes: executed.notes.slice(0, 3),
+   441→        } satisfies ChatAnalystMessage,
+   442→      ],
+   443→    }));
+   444→  },
+   445→
+   446→  addChartToBoard: (messageId) => {
+   447→    const design = useDesignStore.getState();
+   448→    if (!design.doc) {
+   449→      toast.error("No board to place the chart on", {
+   450→        description: "Generate a dashboard first — then the analyst can pin charts to it.",
+   451→      });
+   452→      return;
+   453→    }
+   454→    const message = get().messages.find((m) => m.id === messageId);
+   455→    if (!message || message.role !== "analyst" || !message.chart) return;
+   456→    if (message.addedNodeId) return;
+   457→    const nodeId = placeChart(message.chart, message.question, `Added by the analyst — ${message.headline}`);
+   458→    if (!nodeId) {
+   459→      toast.error("The chart could not be placed.");
+   460→      return;
+   461→    }
+   462→    set((s) => ({
+   463→      messages: s.messages.map((m) =>
+   464→        m.id === messageId && m.role === "analyst" ? { ...m, addedNodeId: nodeId } : m,
+   465→      ),
+   466→    }));
+   467→    toast.success("Chart placed on the board", {
+   468→      description: "It stays live and editable — filters and drilling apply like any element.",
+   469→    });
+   470→  },
+   471→
+   472→  generateBoard: () => {
+   473→    void useEditorStore.getState().generateDashboard();
+   474→  },
+   475→
+   476→  runInsights: async () => {
+   477→    if (get().busy.active) return;
+   478→    const ds = activeDataset();
+   479→    if (!ds) {
+   480→      toast.error("Nothing to study yet", {
+   481→        description: "Import a dataset first — the analyst only reads what the engine has computed.",
+   482→      });
+   483→      return;
+   484→    }
+   485→    const filters = liveRowFilters();
+   486→
+   487→    set({ busy: { active: true, stage: "computing", label: "Scanning for what stands out" } });
+   488→    await wait(200);
+   489→    const insights = discoverInsights(ds, filters);
+   490→
+   491→    set({ busy: { active: true, stage: "explaining", label: "Composing the findings" } });
+   492→    let phrasedByAi = false;
+   493→    let headline = `What stands out in ${ds.name}`;
+   494→    let paragraphs: string[] = [];
+   495→    let bullets: string[] = insights.map((i) => i.title);
+   496→
+   497→    if (insights.length === 0) {
+   498→      paragraphs = [
+   499→        `Nothing unusual surfaced in “${ds.name}” — no strong trend, concentration, anomaly or correlation crossed the thresholds. That is itself a finding: the dataset reads steady.`,
+   500→      ];
+   501→    } else {
+   502→      paragraphs = [insights.map((i) => i.detail).slice(0, 3).join(" ")];
+   503→      try {
+   504→        const data = await postJson<AssistantExplainResponse>(
+   505→          "/api/assistant/explain",
+   506→          {
+   507→            mode: "insights",
+   508→            question: "Find unusual patterns",
+   509→            intent: "insights",
+   510→            dataset: { name: ds.name, rowCount: ds.rowCount },
+   511→            facts: insights.map((i) => i.fact).slice(0, 8),
+   512→          } satisfies AssistantExplainRequest,
+   513→          16_000,
+   514→        );
+   515→        if (data.explanation) {
+   516→          headline = data.explanation.headline;
+   517→          paragraphs = data.explanation.paragraphs.slice(0, 3);
+   518→          bullets = data.explanation.bullets.slice(0, 6);
+   519→          phrasedByAi = true;
+   520→        }
+   521→      } catch {
+   522→        // the deterministic findings already stand
+   523→      }
+   524→    }
+   525→
+   526→    set({ busy: { active: false, stage: "planning", label: "" } });
+   527→    set((s) => ({
+   528→      messages: [
+   529→        ...s.messages,
+   530→        {
+   531→          id: newMessageId(),
+   532→          role: "analyst",
+   533→          at: Date.now(),
+   534→          question: "Find unusual patterns",
+   535→          intent: "insights",
+   536→          headline,
+   537→          paragraphs,
+   538→          bullets,
+   539→          facts: insights.map((i) => i.fact),
+   540→          chart: null,
+   541→          followUps: insights.map((i) => i.followUp).slice(0, 3),
+   542→          offerGenerate: false,
+   543→          offerSummaryCard: false,
+   544→          provenance: { datasetName: ds.name, rowCount: ds.rowCount, filters: filters.length },
+   545→          phrasedByAi,
+   546→          addedNodeId: null,
+   547→          suggestions: [],
+   548→          appliedSuggestionIds: [],
+   549→          notes: [],
+   550→        } satisfies ChatAnalystMessage,
+   551→      ],
+   552→    }));
+   553→  },
+   554→
+   555→  runSummary: async () => {
+   556→    if (get().busy.active) return;
+   557→    const ds = activeDataset();
+   558→    if (!ds) {
+   559→      toast.error("Nothing to summarise yet", { description: "Import a dataset first." });
+   560→      return;
+   561→    }
+   562→    const filters = liveRowFilters();
+   563→
+   564→    set({ busy: { active: true, stage: "computing", label: "Assembling the headline figures" } });
+   565→    await wait(200);
+   566→    const material = executiveFacts(ds, filters);
+   567→
+   568→    set({ busy: { active: true, stage: "explaining", label: "Writing the summary" } });
+   569→    let phrasedByAi = false;
+   570→    let explanation = fallbackExplain("summary", "Summarise this dataset for me", material.facts, material.datasetName);
+   571→    if (material.facts.length > 0) {
+   572→      try {
+   573→        const data = await postJson<AssistantExplainResponse>(
+   574→          "/api/assistant/explain",
+   575→          {
+   576→            mode: "summary",
+   577→            question: "Write the executive summary",
+   578→            intent: "summary",
+   579→            dataset: { name: material.datasetName, rowCount: material.rowCount },
+   580→            facts: material.facts.slice(0, 8),
+   581→          } satisfies AssistantExplainRequest,
+   582→          16_000,
+   583→        );
+   584→        if (data.explanation) {
+   585→          explanation = data.explanation;
+   586→          phrasedByAi = true;
+   587→        }
+   588→      } catch {
+   589→        // the deterministic summary stands
+   590→      }
+   591→    }
+   592→
+   593→    set({ busy: { active: false, stage: "planning", label: "" } });
+   594→    set((s) => ({
+   595→      messages: [
+   596→        ...s.messages,
+   597→        {
+   598→          id: newMessageId(),
+   599→          role: "analyst",
+   600→          at: Date.now(),
+   601→          question: "Write the executive summary",
+   602→          intent: "summary",
+   603→          headline: explanation.headline,
+   604→          paragraphs: explanation.paragraphs.slice(0, 3),
+   605→          bullets: explanation.bullets.slice(0, 6),
+   606→          facts: material.facts,
+   607→          chart: null,
+   608→          followUps: [
+   609→            "What changed recently?",
+   610→            material.facts.length > 0 ? "Build a dashboard for management" : "What stands out?",
+   611→          ].slice(0, 3),
+   612→          offerGenerate: false,
+   613→          offerSummaryCard: true,
+   614→          provenance: { datasetName: material.datasetName, rowCount: material.rowCount, filters: filters.length },
+   615→          phrasedByAi,
+   616→          addedNodeId: null,
+   617→          suggestions: [],
+   618→          appliedSuggestionIds: [],
+   619→          notes: [],
+   620→        } satisfies ChatAnalystMessage,
+   621→      ],
+   622→    }));
+   623→  },
+   624→
+   625→  addSummaryCard: (messageId) => {
+   626→    const design = useDesignStore.getState();
+   627→    if (!design.doc) {
+   628→      toast.error("No board to pin the summary on", {
+   629→        description: "Generate a dashboard first.",
+   630→      });
+   631→      return;
+   632→    }
+   633→    const message = get().messages.find((m) => m.id === messageId);
+   634→    if (!message || message.role !== "analyst") return;
+   635→
+   636→    const lines = [
+   637→      message.headline,
+   638→      ...message.paragraphs.map((p) => p),
+   639→      ...message.bullets.map((b) => `— ${b}`),
+   640→    ].slice(0, 10);
+   641→
+   642→    const node = design.addElementAt("insight", undefined, boardPlacement(260));
+   643→    if (!node) {
+   644→      toast.error("The summary card could not be placed.");
+   645→      return;
+   646→    }
+   647→    design.updateNode(node.id, {
+   648→      spec: { heading: message.headline, lines },
+   649→      title: "Executive summary",
+   650→      name: "Insight card",
+   651→      rationale: `Pinned by the analyst — ${message.provenance.rowCount.toLocaleString()} rows, computed on-device.`,
+   652→    });
+   653→    toast.success("Executive summary pinned to the board", {
+   654→      description: "It reads like any insight card and stays editable.",
+   655→    });
+   656→  },
+   657→
+   658→  runCritique: async () => {
+   659→    if (get().busy.active) return;
+   660→    const editor = useEditorStore.getState();
+   661→    const design = useDesignStore.getState();
+   662→    const ds = activeDataset();
+   663→    if (!ds) {
+   664→      toast.error("Nothing to critique yet", { description: "Import a dataset first." });
+   665→      return;
+   666→    }
+   667→
+   668→    set({ busy: { active: true, stage: "computing", label: "Reading the board" } });
+   669→    const resolved = resolveDataset(ds);
+   670→    const doc = editor.dashboard;
+   671→    const roles = new Map(resolved.profile.columns.map((c) => [c.name, c.role]));
+   672→
+   673→    const nodes = doc
+   674→      ? doc.pages.flatMap((page) => page.nodes).slice(0, 40).map((node: CanvasNode) => {
+   675→          const binding = node.binding && "chartKind" in node.binding ? node.binding : null;
+   676→          return {
+   677→            kind: node.kind,
+   678→            title: node.title ?? node.name ?? node.kind,
+   679→            ...(binding
+   680→              ? {
+   681→                  chartKind: binding.chartKind,
+   682→                  dimension: binding.dimension ?? undefined,
+   683→                  measure: binding.measure ?? undefined,
+   684→                }
+   685→              : {}),
+   686→          };
+   687→        })
+   688→      : [];
+   689→
+   690→    const datasetContext = {
+   691→      name: ds.name,
+   692→      rowCount: ds.rowCount,
+   693→      columns: resolved.columns.slice(0, 40).map((c) => ({
+   694→        name: c.name,
+   695→        type: c.type,
+   696→        role: roles.get(c.name),
+   697→        presentation: c.presentation,
+   698→        distinct: resolved.profile.columns.find((p) => p.name === c.name)?.distinct ?? null,
+   699→      })),
+   700→      intelligence: {
+   701→        measures: resolved.intelligence.measures.slice(0, 12),
+   702→        dimensions: resolved.intelligence.dimensions.slice(0, 12),
+   703→        dateColumns: resolved.intelligence.dateColumns.slice(0, 8),
+   704→      },
+   705→    };
+   706→    const dashboardContext = {
+   707→      exists: doc !== null,
+   708→      title: doc?.title ?? "",
+   709→      subtitle: doc?.subtitle ?? null,
+   710→      pageCount: doc?.pages.length ?? 0,
+   711→      nodes,
+   712→      hasFilters: nodes.some((n) => n.kind === "filter"),
+   713→    };
+   714→
+   715→    let critique;
+   716→    let phrasedByAi = false;
+   717→    try {
+   718→      const data = await postJson<CritiqueResponse>(
+   719→        "/api/assistant/critique",
+   720→        { dataset: datasetContext, dashboard: dashboardContext } satisfies CritiqueRequest,
+   721→        16_000,
+   722→      );
+   723→      if (!data.critique) throw new Error(data.error ?? "no critique");
+   724→      critique = {
+   725→        summary: data.critique.summary,
+   726→        suggestions: sanitizeCritique(data.critique.suggestions, datasetContext),
+   727→      };
+   728→      phrasedByAi = true;
+   729→    } catch {
+   730→      critique = fallbackCritique(datasetContext, dashboardContext);
+   731→    }
+   732→
+   733→    set({ busy: { active: false, stage: "planning", label: "" } });
+   734→    set((s) => ({
+   735→      messages: [
+   736→        ...s.messages,
+   737→        {
+   738→          id: newMessageId(),
+   739→          role: "analyst",
+   740→          at: Date.now(),
+   741→          question: "Improve this dashboard",
+   742→          intent: "critique",
+   743→          headline: critique.summary,
+   744→          paragraphs: [],
+   745→          bullets: [],
+   746→          facts: [],
+   747→          chart: null,
+   748→          followUps: ["Build a dashboard for management", "Write the executive summary"].slice(0, 2),
+   749→          offerGenerate: !doc,
+   750→          offerSummaryCard: false,
+   751→          provenance: { datasetName: ds.name, rowCount: ds.rowCount, filters: 0 },
+   752→          phrasedByAi,
+   753→          addedNodeId: null,
+   754→          suggestions: critique.suggestions,
+   755→          appliedSuggestionIds: [],
+   756→          notes: [],
+   757→        } satisfies ChatAnalystMessage,
+   758→      ],
+   759→    }));
+   760→  },
+   761→
+   762→  applySuggestion: (messageId, suggestionId) => {
+   763→    const message = get().messages.find((m) => m.id === messageId);
+   764→    if (!message || message.role !== "analyst") return;
+   765→    const suggestion = message.suggestions.find((s) => s.id === suggestionId);
+   766→    if (!suggestion || message.appliedSuggestionIds.includes(suggestionId)) return;
+   767→
+   768→    const ok = applyAction(suggestion.action);
+   769→    if (!ok) return;
+   770→
+   771→    set((s) => ({
+   772→      messages: s.messages.map((m) =>
+   773→        m.id === messageId && m.role === "analyst"
+   774→          ? { ...m, appliedSuggestionIds: [...m.appliedSuggestionIds, suggestionId] }
+   775→          : m,
+   776→      ),
+   777→    }));
+   778→    toast.success(suggestion.title, { description: "Applied — with undo available in the editor." });
+   779→  },
+   780→
+   781→  applyAllSuggestions: (messageId) => {
+   782→    const message = get().messages.find((m) => m.id === messageId);
+   783→    if (!message || message.role !== "analyst") return;
+   784→    for (const suggestion of message.suggestions) {
+   785→      if (message.appliedSuggestionIds.includes(suggestion.id)) continue;
+   786→      if (suggestion.action.type === "regenerate") continue; // one pass is enough
+   787→      applyAction(suggestion.action);
+   788→    }
+   789→    set((s) => ({
+   790→      messages: s.messages.map((m) =>
+   791→        m.id === messageId && m.role === "analyst"
+   792→          ? {
+   793→              ...m,
+   794→              appliedSuggestionIds: message.suggestions
+   795→                .filter((sug) => sug.action.type !== "regenerate")
+   796→                .map((sug) => sug.id),
+   797→            }
+   798→          : m,
+   799→      ),
+   800→    }));
+   801→    toast.success("The redesign was applied", {
+   802→      description: "Every suggestion landed on the board — undo is available in the editor.",
+   803→    });
+   804→  },
+   805→
+   806→  clear: () => {
+   807→    if (get().busy.active) return;
+   808→    set({ messages: [] });
+   809→  },
+   810→}));
+   811→
+   812→/** Forget the conversation when the workspace opens another project. */
+   813→let lastProjectId: string | null = null;
+   814→useEditorStore.subscribe((state) => {
+   815→  if (state.projectId !== lastProjectId) {
+   816→    lastProjectId = state.projectId;
+   817→    useAssistantStore.getState().clear();
+   818→  }
+   819→});
+   820→

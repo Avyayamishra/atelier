@@ -1,0 +1,746 @@
+     1→/**
+     2→ * ATELIER — DATASET INTELLIGENCE
+     3→ * Layer 1 (data engine), pure TypeScript, browser-side only.
+     4→ *
+     5→ * The deterministic study of a parsed dataset: buckets columns by semantic
+     6→ * role, ranks measures by name keywords, computes headline KPIs and
+     7→ * derived measures (profit margin, gross margin, average order value,
+     8→ * return on cost), describes column relationships (dimensions, dates,
+     9→ * Pearson correlations) and analysis suggestions, and assesses data
+    10→ * quality. No AI, no randomness, no clock — the same input always yields
+    11→ * the same report. Never throws; empty datasets yield an empty report.
+    12→ *
+    13→ * Columns of phase-1 profiles (persisted before roles existed) get their
+    14→ * role derived on the fly, so lazy recompute works on old records.
+    15→ */
+    16→
+    17→import { decideSemanticRole } from "./infer";
+    18→import type {
+    19→  AnalysisSuggestion,
+    20→  CellValue,
+    21→  ColumnProfile,
+    22→  ColumnRelationship,
+    23→  DataColumn,
+    24→  DataQualityReport,
+    25→  DatasetProfile,
+    26→  DateGrain,
+    27→  DerivedMeasure,
+    28→  IntelligenceReport,
+    29→  KpiCandidate,
+    30→  NumericPresentation,
+    31→  SemanticRole,
+    32→} from "./types";
+    33→
+    34→/* ------------------------------------------------------------------ *
+    35→ * Constants
+    36→ * ------------------------------------------------------------------ */
+    37→
+    38→/** KPI candidates surfaced at the top of the report. */
+    39→const MAX_KPI_COUNT = 6;
+    40→/** Measures turned into headline KPIs (after "Records"). */
+    41→const TOP_MEASURE_KPI_COUNT = 3;
+    42→/** Analysis suggestions surfaced to the user. */
+    43→const MAX_SUGGESTIONS = 8;
+    44→/** Column relationships described in the report. */
+    45→const MAX_RELATIONSHIPS = 10;
+    46→/** Quality notes (deterministic sentences). */
+    47→const MAX_QUALITY_NOTES = 5;
+    48→/** Measures charted per date column in trend suggestions. */
+    49→const TREND_MEASURE_COUNT = 2;
+    50→/** Dimension cardinality window used for comparisons / slices. */
+    51→const COMPARISON_MIN_DISTINCT = 2;
+    52→const COMPARISON_MAX_DISTINCT = 25;
+    53→/** Cardinality window used for composition (share-of-rows) suggestions. */
+    54→const COMPOSITION_MAX_DISTINCT = 7;
+    55→/** Measures entered into pairwise correlation. */
+    56→const CORRELATION_MEASURE_COUNT = 4;
+    57→/** Row cap for correlation sampling (deterministic: the FIRST rows). */
+    58→const CORRELATION_ROW_SAMPLE = 100000;
+    59→/** Minimum |r| for a measure-measure relationship. */
+    60→const CORRELATION_MIN_R = 0.45;
+    61→/** Duplicate-row detection is skipped above this dataset size. */
+    62→const DUPLICATE_ROW_LIMIT = 200000;
+    63→/** First non-null values probed for UUID shape (legacy profiles). */
+    64→const UUID_PROBE_LIMIT = 20;
+    65→
+    66→/** Date-grain thresholds, in days of span. */
+    67→const GRAIN_DAY_MAX_DAYS = 90;
+    68→const GRAIN_MONTH_MAX_DAYS = 730;
+    69→const GRAIN_QUARTER_MAX_DAYS = 2920;
+    70→
+    71→/** Measure importance keywords (word-boundary, case-insensitive). */
+    72→const MEASURE_KEYWORD_WEIGHTS: Array<{ pattern: RegExp; weight: number }> = [
+    73→  { pattern: /\b(sales|revenue|turnover|income|gross)\b/i, weight: 5 },
+    74→  { pattern: /\b(profit|margin|earnings)\b/i, weight: 4 },
+    75→  { pattern: /\b(amount|total|value)\b/i, weight: 3 },
+    76→  { pattern: /\b(cost|expense|spend)\b/i, weight: 3 },
+    77→  { pattern: /\b(price|rate)\b/i, weight: 2 },
+    78→  { pattern: /\b(quantity|units|volume|count|orders)\b/i, weight: 2 },
+    79→];
+    80→
+    81→/** Keyword classes used to pair measures into derived metrics. */
+    82→const REVENUE_LIKE_RE = /\b(sales|revenue|turnover|gross)\b/i;
+    83→const PROFIT_LIKE_RE = /\b(profit|earnings)\b/i;
+    84→const COST_LIKE_RE = /\b(cost|expense|spend)\b/i;
+    85→const UNITS_LIKE_RE = /\b(units|quantity|volume|orders|count)\b/i;
+    86→/** Additive-sounding names sum; everything else averages. */
+    87→const ADDITIVE_NAME_RE = /\b(sales|revenue|profit|cost|amount|total|units|quantity|count)\b/i;
+    88→
+    89→const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+    90→
+    91→/* ------------------------------------------------------------------ *
+    92→ * Small helpers
+    93→ * ------------------------------------------------------------------ */
+    94→
+    95→/** A column reference: name, position, resolved role, profile, presentation. */
+    96→interface ColumnRef {
+    97→  name: string;
+    98→  index: number;
+    99→  role: SemanticRole;
+   100→  profile?: ColumnProfile;
+   101→  presentation?: NumericPresentation;
+   102→}
+   103→
+   104→/** Deterministic identifier slug for KPI / suggestion ids. */
+   105→function slug(name: string): string {
+   106→  const s = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+   107→  return s === "" ? "col" : s;
+   108→}
+   109→
+   110→/** Round to two decimals (deterministic display values). */
+   111→function round2(x: number): number {
+   112→  return Math.round(x * 100) / 100;
+   113→}
+   114→
+   115→/** Round to one decimal (percentages). */
+   116→function round1(x: number): number {
+   117→  return Math.round(x * 10) / 10;
+   118→}
+   119→
+   120→/** Importance score of a measure by its name (other numeric names = 1). */
+   121→function measureScore(name: string): number {
+   122→  let score = 1;
+   123→  for (const { pattern, weight } of MEASURE_KEYWORD_WEIGHTS) {
+   124→    if (weight > score && pattern.test(name)) score = weight;
+   125→  }
+   126→  return score;
+   127→}
+   128→
+   129→/** Recommended grain from the day span (unknown span defaults to month). */
+   130→function grainForDays(days: number | undefined): DateGrain {
+   131→  if (days === undefined) return "month";
+   132→  if (days <= GRAIN_DAY_MAX_DAYS) return "day";
+   133→  if (days <= GRAIN_MONTH_MAX_DAYS) return "month";
+   134→  if (days <= GRAIN_QUARTER_MAX_DAYS) return "quarter";
+   135→  return "year";
+   136→}
+   137→
+   138→/** Days between two ISO dates via Date.UTC (timezone-safe). */
+   139→function spanInDays(a: string, b: string): number | undefined {
+   140→  const ma = ISO_DAY_RE.exec(a);
+   141→  const mb = ISO_DAY_RE.exec(b);
+   142→  if (ma === null || mb === null) return undefined;
+   143→  const ta = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
+   144→  const tb = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
+   145→  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return undefined;
+   146→  return Math.round((tb - ta) / 86400000);
+   147→}
+   148→
+   149→/** Day span of a date column, from the profile or its date bounds. */
+   150→function daysOfColumn(ref: ColumnRef): number | undefined {
+   151→  const p = ref.profile;
+   152→  if (p === undefined) return undefined;
+   153→  if (p.dateSpanDays !== undefined) return p.dateSpanDays;
+   154→  if (p.minDate !== undefined && p.maxDate !== undefined) {
+   155→    return spanInDays(p.minDate, p.maxDate);
+   156→  }
+   157→  return undefined;
+   158→}
+   159→
+   160→/** First non-null string values of a column — the UUID shape probe. */
+   161→function probeUuids(rows: CellValue[][], index: number): string[] {
+   162→  const probe: string[] = [];
+   163→  for (let r = 0; r < rows.length && probe.length < UUID_PROBE_LIMIT; r++) {
+   164→    const v = rows[r][index] ?? null;
+   165→    if (typeof v === "string") probe.push(v);
+   166→  }
+   167→  return probe;
+   168→}
+   169→
+   170→/** Pearson r over paired samples; null when undefined / degenerate. */
+   171→function pearson(xs: number[], ys: number[]): number | null {
+   172→  const n = xs.length;
+   173→  if (n < 2) return null;
+   174→  let sumX = 0;
+   175→  let sumY = 0;
+   176→  for (let i = 0; i < n; i++) {
+   177→    sumX += xs[i];
+   178→    sumY += ys[i];
+   179→  }
+   180→  const meanX = sumX / n;
+   181→  const meanY = sumY / n;
+   182→  let numerator = 0;
+   183→  let squaresX = 0;
+   184→  let squaresY = 0;
+   185→  for (let i = 0; i < n; i++) {
+   186→    const dx = xs[i] - meanX;
+   187→    const dy = ys[i] - meanY;
+   188→    numerator += dx * dy;
+   189→    squaresX += dx * dx;
+   190→    squaresY += dy * dy;
+   191→  }
+   192→  const denominator = Math.sqrt(squaresX * squaresY);
+   193→  if (denominator === 0) return null;
+   194→  const r = numerator / denominator;
+   195→  return Number.isFinite(r) ? Math.max(-1, Math.min(1, r)) : null;
+   196→}
+   197→
+   198→/** Paired numeric samples for two columns (both non-null), first N rows. */
+   199→function collectPairs(
+   200→  rows: CellValue[][],
+   201→  a: number,
+   202→  b: number,
+   203→): { xs: number[]; ys: number[] } {
+   204→  const xs: number[] = [];
+   205→  const ys: number[] = [];
+   206→  const limit = Math.min(rows.length, CORRELATION_ROW_SAMPLE);
+   207→  for (let r = 0; r < limit; r++) {
+   208→    const row = rows[r];
+   209→    const va = row[a] ?? null;
+   210→    const vb = row[b] ?? null;
+   211→    if (
+   212→      typeof va === "number" &&
+   213→      Number.isFinite(va) &&
+   214→      typeof vb === "number" &&
+   215→      Number.isFinite(vb)
+   216→    ) {
+   217→      xs.push(va);
+   218→      ys.push(vb);
+   219→    }
+   220→  }
+   221→  return { xs, ys };
+   222→}
+   223→
+   224→/** Sensible empty report for empty datasets (never throws). */
+   225→function emptyReport(rowCount: number): IntelligenceReport {
+   226→  return {
+   227→    measures: [],
+   228→    dimensions: [],
+   229→    dateColumns: [],
+   230→    identifiers: [],
+   231→    geography: [],
+   232→    flags: [],
+   233→    kpis: [],
+   234→    suggestions: [],
+   235→    relationships: [],
+   236→    derivedMeasures: [],
+   237→    dateGrain: null,
+   238→    quality: {
+   239→      totalRows: rowCount,
+   240→      completeRows: 0,
+   241→      duplicateRows: 0,
+   242→      missingCells: 0,
+   243→      missingPercent: 0,
+   244→      outlierColumns: [],
+   245→      notes: [rowCount === 0 ? "Dataset has no rows" : "Dataset has no columns"],
+   246→    },
+   247→  };
+   248→}
+   249→
+   250→/* ------------------------------------------------------------------ *
+   251→ * The intelligence engine
+   252→ * ------------------------------------------------------------------ */
+   253→
+   254→/**
+   255→ * Build the deterministic intelligence report of a dataset: role buckets,
+   256→ * ranked measures, KPIs, derived measures, relationships, suggestions,
+   257→ * the recommended date grain and the quality assessment.
+   258→ */
+   259→export function buildIntelligence(
+   260→  profile: DatasetProfile,
+   261→  columns: DataColumn[],
+   262→  rows: CellValue[][],
+   263→): IntelligenceReport {
+   264→  const rowCount = rows.length;
+   265→  const columnCount = columns.length;
+   266→  if (rowCount === 0 || columnCount === 0) return emptyReport(rowCount);
+   267→
+   268→  // -- roles: from the profile, or derived on the fly (phase-1 records) --
+   269→  const refs: ColumnRef[] = columns.map((col, i) => {
+   270→    const p: ColumnProfile | undefined = profile.columns[i];
+   271→    const role: SemanticRole =
+   272→      p !== undefined && p.role !== undefined
+   273→        ? p.role
+   274→        : decideSemanticRole({
+   275→            name: col.name,
+   276→            type: col.type,
+   277→            rowCount,
+   278→            distinct: p !== undefined ? (p.distinct ?? null) : null,
+   279→            topValues: p !== undefined ? (p.topValues ?? []).map((t) => t.value) : [],
+   280→            uuidProbe: probeUuids(rows, i),
+   281→          });
+   282→    return {
+   283→      name: col.name,
+   284→      index: i,
+   285→      role,
+   286→      profile: p,
+   287→      presentation: p?.presentation ?? col.presentation,
+   288→    };
+   289→  });
+   290→
+   291→  // -- role buckets (column order preserved) --------------------------------
+   292→  const measures: ColumnRef[] = [];
+   293→  const dimensions: ColumnRef[] = [];
+   294→  const dateColumns: ColumnRef[] = [];
+   295→  const identifiers: ColumnRef[] = [];
+   296→  const geography: ColumnRef[] = [];
+   297→  const flags: ColumnRef[] = [];
+   298→  for (const ref of refs) {
+   299→    switch (ref.role) {
+   300→      case "measure":
+   301→        measures.push(ref);
+   302→        break;
+   303→      case "dimension":
+   304→        dimensions.push(ref);
+   305→        break;
+   306→      case "date":
+   307→        dateColumns.push(ref);
+   308→        break;
+   309→      case "identifier":
+   310→        identifiers.push(ref);
+   311→        break;
+   312→      case "geography":
+   313→        geography.push(ref);
+   314→        break;
+   315→      case "flag":
+   316→        flags.push(ref);
+   317→        break;
+   318→      default:
+   319→        break; // "text" / "unknown": no analysis bucket
+   320→    }
+   321→  }
+   322→
+   323→  // -- measures ranked by name importance (ties keep column order) ---------
+   324→  const ranked = measures.map((ref) => ({ ref, score: measureScore(ref.name) }));
+   325→  ranked.sort((a, b) => b.score - a.score || a.ref.index - b.ref.index);
+   326→  const orderedMeasures = ranked.map((entry) => entry.ref);
+   327→  const primary: ColumnRef | undefined = orderedMeasures[0];
+   328→  const second: ColumnRef | undefined = orderedMeasures[1];
+   329→
+   330→  // -- column sums / counts from the rows (nulls skipped), one pass -------
+   331→  const measureSums = new Map<number, { sum: number; count: number }>();
+   332→  for (const ref of measures) measureSums.set(ref.index, { sum: 0, count: 0 });
+   333→  for (const row of rows) {
+   334→    for (const ref of measures) {
+   335→      const v = row[ref.index] ?? null;
+   336→      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+   337→      const acc = measureSums.get(ref.index);
+   338→      if (acc === undefined) continue;
+   339→      acc.sum += v;
+   340→      acc.count++;
+   341→    }
+   342→  }
+   343→  const sumOf = (ref: ColumnRef): number | null => {
+   344→    if (ref.profile !== undefined && ref.profile.sum !== undefined) return ref.profile.sum;
+   345→    const acc = measureSums.get(ref.index);
+   346→    return acc !== undefined && acc.count > 0 ? acc.sum : null;
+   347→  };
+   348→  const meanOf = (ref: ColumnRef): number | null => {
+   349→    if (ref.profile !== undefined && ref.profile.mean !== undefined) return ref.profile.mean;
+   350→    const acc = measureSums.get(ref.index);
+   351→    return acc !== undefined && acc.count > 0 ? acc.sum / acc.count : null;
+   352→  };
+   353→
+   354→  // -- derived measures (deterministic keyword pairs among measures) ------
+   355→  const findMeasure = (pattern: RegExp): ColumnRef | undefined =>
+   356→    orderedMeasures.find((ref) => pattern.test(ref.name));
+   357→  const revenueLike = findMeasure(REVENUE_LIKE_RE);
+   358→  const profitLike = findMeasure(PROFIT_LIKE_RE);
+   359→  const costLike = findMeasure(COST_LIKE_RE);
+   360→  const unitsLike = findMeasure(UNITS_LIKE_RE);
+   361→  const sumOrNull = (ref: ColumnRef | undefined): number | null =>
+   362→    ref !== undefined ? sumOf(ref) : null;
+   363→
+   364→  const derivedMeasures: DerivedMeasure[] = [];
+   365→  if (revenueLike !== undefined && profitLike !== undefined && revenueLike.index !== profitLike.index) {
+   366→    const sRev = sumOrNull(revenueLike);
+   367→    const sProf = sumOrNull(profitLike);
+   368→    if (sRev !== null && sRev !== 0 && sProf !== null && Number.isFinite(sProf / sRev)) {
+   369→      derivedMeasures.push({
+   370→        name: "Profit margin",
+   371→        formula: `${profitLike.name} ÷ ${revenueLike.name}`,
+   372→        columns: [profitLike.name, revenueLike.name],
+   373→        value: (sProf / sRev) * 100,
+   374→        presentation: "percent",
+   375→        note: "Share of revenue kept as profit",
+   376→      });
+   377→    }
+   378→  }
+   379→  if (revenueLike !== undefined && costLike !== undefined && revenueLike.index !== costLike.index) {
+   380→    const sRev = sumOrNull(revenueLike);
+   381→    const sCost = sumOrNull(costLike);
+   382→    if (sRev !== null && sRev !== 0 && sCost !== null && Number.isFinite((sRev - sCost) / sRev)) {
+   383→      derivedMeasures.push({
+   384→        name: "Gross margin",
+   385→        formula: `(${revenueLike.name} − ${costLike.name}) ÷ ${revenueLike.name}`,
+   386→        columns: [revenueLike.name, costLike.name],
+   387→        value: ((sRev - sCost) / sRev) * 100,
+   388→        presentation: "percent",
+   389→        note: "Share of revenue left after cost",
+   390→      });
+   391→    }
+   392→  }
+   393→  if (revenueLike !== undefined && unitsLike !== undefined && revenueLike.index !== unitsLike.index) {
+   394→    const sRev = sumOrNull(revenueLike);
+   395→    const sUnits = sumOrNull(unitsLike);
+   396→    if (sRev !== null && sUnits !== null && sUnits !== 0 && Number.isFinite(sRev / sUnits)) {
+   397→      derivedMeasures.push({
+   398→        name: "Average order value",
+   399→        formula: `${revenueLike.name} ÷ ${unitsLike.name}`,
+   400→        columns: [revenueLike.name, unitsLike.name],
+   401→        value: sRev / sUnits,
+   402→        presentation: revenueLike.presentation === "currency" ? "currency" : "decimal",
+   403→        note: "Revenue per unit sold",
+   404→      });
+   405→    }
+   406→  }
+   407→  if (profitLike !== undefined && costLike !== undefined && profitLike.index !== costLike.index) {
+   408→    const sProf = sumOrNull(profitLike);
+   409→    const sCost = sumOrNull(costLike);
+   410→    if (sCost !== null && sCost !== 0 && sProf !== null && Number.isFinite(sProf / sCost)) {
+   411→      derivedMeasures.push({
+   412→        name: "Return on cost",
+   413→        formula: `${profitLike.name} ÷ ${costLike.name}`,
+   414→        columns: [profitLike.name, costLike.name],
+   415→        value: (sProf / sCost) * 100,
+   416→        presentation: "percent",
+   417→        note: "Profit generated per unit of cost",
+   418→      });
+   419→    }
+   420→  }
+   421→
+   422→  // -- KPI candidates ------------------------------------------------------
+   423→  const kpis: KpiCandidate[] = [
+   424→    {
+   425→      id: "kpi-records",
+   426→      label: "Records",
+   427→      column: "",
+   428→      agg: "count",
+   429→      value: rowCount,
+   430→      presentation: "integer",
+   431→      formula: "COUNT(*)",
+   432→    },
+   433→  ];
+   434→  for (const ref of orderedMeasures.slice(0, TOP_MEASURE_KPI_COUNT)) {
+   435→    const useAverage =
+   436→      ref.presentation === "percent" ||
+   437→      (ref.presentation !== "currency" && !ADDITIVE_NAME_RE.test(ref.name));
+   438→    const value = useAverage ? meanOf(ref) : sumOf(ref);
+   439→    kpis.push({
+   440→      id: `kpi-${useAverage ? "avg" : "sum"}-${slug(ref.name)}`,
+   441→      label: `${useAverage ? "Average" : "Total"} ${ref.name}`,
+   442→      column: ref.name,
+   443→      agg: useAverage ? "avg" : "sum",
+   444→      value: value ?? 0,
+   445→      presentation: ref.presentation,
+   446→      formula: `${useAverage ? "AVG" : "SUM"}(${ref.name})`,
+   447→    });
+   448→  }
+   449→  for (const derived of derivedMeasures) {
+   450→    if (kpis.length >= MAX_KPI_COUNT) break;
+   451→    kpis.push({
+   452→      id: `kpi-derived-${slug(derived.name)}`,
+   453→      label: derived.name,
+   454→      column: "",
+   455→      agg: "derived",
+   456→      value: derived.value,
+   457→      presentation: derived.presentation,
+   458→      formula: derived.formula,
+   459→    });
+   460→  }
+   461→  const cappedKpis = kpis.slice(0, MAX_KPI_COUNT);
+   462→
+   463→  // -- relationships ---------------------------------------------------------
+   464→  const relationships: ColumnRelationship[] = [];
+   465→
+   466→  // primary measure × each date column
+   467→  if (primary !== undefined) {
+   468→    for (const dateRef of dateColumns) {
+   469→      const p = dateRef.profile;
+   470→      const n = p !== undefined ? (p.distinct ?? rowCount - p.nulls) : rowCount;
+   471→      const note =
+   472→        p !== undefined && p.minDate !== undefined && p.maxDate !== undefined
+   473→          ? `${n} distinct dates between ${p.minDate} and ${p.maxDate} — ready for time series`
+   474→          : `${n} distinct dates — ready for time series`;
+   475→      relationships.push({ a: primary.name, b: dateRef.name, type: "measure-date", note });
+   476→    }
+   477→  }
+   478→
+   479→  // primary (and second) measure × slicable dimensions and geographies
+   480→  const comparisonDims = [...dimensions, ...geography]
+   481→    .map((ref) => ({ ref, distinct: ref.profile?.distinct ?? null }))
+   482→    .filter(
+   483→      (d): d is { ref: ColumnRef; distinct: number } =>
+   484→        d.distinct !== null &&
+   485→        d.distinct >= COMPARISON_MIN_DISTINCT &&
+   486→        d.distinct <= COMPARISON_MAX_DISTINCT,
+   487→    );
+   488→  for (const measure of [primary, second]) {
+   489→    if (measure === undefined) continue;
+   490→    for (const dim of comparisonDims) {
+   491→      relationships.push({
+   492→        a: measure.name,
+   493→        b: dim.ref.name,
+   494→        type: dim.ref.role === "geography" ? "measure-geography" : "measure-dimension",
+   495→        note: `Slices ${measure.name} across ${dim.distinct} values of ${dim.ref.name}`,
+   496→      });
+   497→    }
+   498→  }
+   499→
+   500→  // pairwise Pearson r among the top measures (first 100k rows, both non-null)
+   501→  const correlationPairCounts = new Map<string, number>();
+   502→  const correlationMeasures = orderedMeasures.slice(0, CORRELATION_MEASURE_COUNT);
+   503→  for (let i = 0; i < correlationMeasures.length; i++) {
+   504→    for (let j = i + 1; j < correlationMeasures.length; j++) {
+   505→      const pair = collectPairs(rows, correlationMeasures[i].index, correlationMeasures[j].index);
+   506→      const r = pearson(pair.xs, pair.ys);
+   507→      if (r === null || Math.abs(r) < CORRELATION_MIN_R) continue;
+   508→      const rounded = round2(r);
+   509→      correlationPairCounts.set(
+   510→        `${correlationMeasures[i].name}\u001f${correlationMeasures[j].name}`,
+   511→        pair.xs.length,
+   512→      );
+   513→      relationships.push({
+   514→        a: correlationMeasures[i].name,
+   515→        b: correlationMeasures[j].name,
+   516→        type: "measure-measure",
+   517→        correlation: rounded,
+   518→        note: `r = ${rounded} — ${r > 0 ? "moves together" : "moves opposite"}`,
+   519→      });
+   520→    }
+   521→  }
+   522→  const cappedRelationships = relationships.slice(0, MAX_RELATIONSHIPS);
+   523→
+   524→  // -- suggestions ------------------------------------------------------------
+   525→  const suggestions: AnalysisSuggestion[] = [];
+   526→
+   527→  // trend: each date column × the top measures
+   528→  if (primary !== undefined) {
+   529→    const trendMeasures = orderedMeasures.slice(0, TREND_MEASURE_COUNT);
+   530→    for (const dateRef of dateColumns) {
+   531→      const p = dateRef.profile;
+   532→      const grain = grainForDays(daysOfColumn(dateRef));
+   533→      const n = p !== undefined ? (p.distinct ?? rowCount - p.nulls) : rowCount;
+   534→      for (let i = 0; i < trendMeasures.length; i++) {
+   535→        const measure = trendMeasures[i];
+   536→        suggestions.push({
+   537→          id: `sug-trend-${slug(measure.name)}-${slug(dateRef.name)}`,
+   538→          kind: "trend",
+   539→          title: `${measure.name} over time`,
+   540→          description: `Aggregate by ${grain} across ${n} distinct dates`,
+   541→          measure: measure.name,
+   542→          dimension: dateRef.name,
+   543→          dateGrain: grain,
+   544→          strength: i === 0 ? 0.9 : 0.85,
+   545→        });
+   546→      }
+   547→    }
+   548→  }
+   549→
+   550→  // comparison: the primary measure across slicable dimensions
+   551→  if (primary !== undefined) {
+   552→    for (const dim of comparisonDims) {
+   553→      suggestions.push({
+   554→        id: `sug-compare-${slug(primary.name)}-${slug(dim.ref.name)}`,
+   555→        kind: "comparison",
+   556→        title: `${primary.name} by ${dim.ref.name}`,
+   557→        description: `Compare ${dim.distinct} ${dim.ref.name} values by total ${primary.name}`,
+   558→        measure: primary.name,
+   559→        dimension: dim.ref.name,
+   560→        strength: dim.ref.role === "geography" ? 0.82 : 0.8,
+   561→      });
+   562→    }
+   563→  }
+   564→
+   565→  // composition: boolean / low-cardinality columns
+   566→  const compositionDims = [...dimensions, ...geography, ...flags]
+   567→    .map((ref) => ({ ref, distinct: ref.profile?.distinct ?? null }))
+   568→    .filter(
+   569→      (d): d is { ref: ColumnRef; distinct: number } =>
+   570→        d.distinct !== null &&
+   571→        d.distinct >= COMPARISON_MIN_DISTINCT &&
+   572→        d.distinct <= COMPOSITION_MAX_DISTINCT,
+   573→    );
+   574→  for (const dim of compositionDims) {
+   575→    suggestions.push({
+   576→      id: `sug-share-${slug(dim.ref.name)}`,
+   577→      kind: "composition",
+   578→      title: `Share of rows by ${dim.ref.name}`,
+   579→      description: `Row counts across ${dim.distinct} values`,
+   580→      dimension: dim.ref.name,
+   581→      strength: 0.6,
+   582→    });
+   583→  }
+   584→
+   585→  // correlation: from the measure-measure relationships
+   586→  for (const rel of relationships) {
+   587→    if (rel.type !== "measure-measure") continue;
+   588→    const n = correlationPairCounts.get(`${rel.a}\u001f${rel.b}`) ?? 0;
+   589→    suggestions.push({
+   590→      id: `sug-corr-${slug(rel.a)}-${slug(rel.b)}`,
+   591→      kind: "correlation",
+   592→      title: `${rel.a} vs ${rel.b}`,
+   593→      description: `r = ${rel.correlation} over ${n} paired rows`,
+   594→      measure: rel.a,
+   595→      secondMeasure: rel.b,
+   596→      strength: 0.55,
+   597→    });
+   598→  }
+   599→
+   600→  // distribution: measures with outliers or a wide spread
+   601→  for (const ref of orderedMeasures) {
+   602→    const p = ref.profile;
+   603→    const outliers = p?.outlierCount ?? 0;
+   604→    const range = (p?.max ?? 0) - (p?.min ?? 0);
+   605→    const iqr = p?.iqr ?? 0;
+   606→    const spread = iqr > 0 && range > 8 * iqr;
+   607→    if (outliers <= 0 && !spread) continue;
+   608→    suggestions.push({
+   609→      id: `sug-dist-${slug(ref.name)}`,
+   610→      kind: "distribution",
+   611→      title: `Distribution of ${ref.name}`,
+   612→      description:
+   613→        outliers > 0 ? `${outliers} outliers beyond 1.5×IQR` : `Wide spread across ${round2(range)}`,
+   614→      measure: ref.name,
+   615→      strength: 0.5,
+   616→    });
+   617→  }
+   618→
+   619→  // derived: each computed derived measure
+   620→  for (const derived of derivedMeasures) {
+   621→    suggestions.push({
+   622→      id: `sug-derived-${slug(derived.name)}`,
+   623→      kind: "derived",
+   624→      title: `${derived.name} — available as a metric`,
+   625→      description: derived.formula,
+   626→      measure: derived.name,
+   627→      strength: 0.65,
+   628→    });
+   629→  }
+   630→
+   631→  suggestions.sort((a, b) => b.strength - a.strength); // stable: ties keep order
+   632→  const cappedSuggestions = suggestions.slice(0, MAX_SUGGESTIONS);
+   633→
+   634→  // -- temporal grain ---------------------------------------------------------
+   635→  let dateGrain: IntelligenceReport["dateGrain"] = null;
+   636→  if (dateColumns.length > 0) {
+   637→    const dateRef = dateColumns[0];
+   638→    const days = daysOfColumn(dateRef);
+   639→    const grain = grainForDays(days);
+   640→    dateGrain = {
+   641→      column: dateRef.name,
+   642→      grain,
+   643→      reason:
+   644→        days !== undefined
+   645→          ? `${days} days of data → ${grain} grain`
+   646→          : `Date span unknown → ${grain} grain`,
+   647→    };
+   648→  }
+   649→
+   650→  // -- quality -----------------------------------------------------------------
+   651→  let completeRows = 0;
+   652→  let missingCells = 0;
+   653→  for (const row of rows) {
+   654→    let complete = true;
+   655→    for (let c = 0; c < columnCount; c++) {
+   656→      const v = row[c] ?? null;
+   657→      if (v === null) {
+   658→        complete = false;
+   659→        missingCells++;
+   660→      }
+   661→    }
+   662→    if (complete) completeRows++;
+   663→  }
+   664→  const missingPercent =
+   665→    rowCount > 0 && columnCount > 0
+   666→      ? round1((missingCells / (rowCount * columnCount)) * 100)
+   667→      : 0;
+   668→
+   669→  let duplicateRows = -1;
+   670→  if (rowCount <= DUPLICATE_ROW_LIMIT) {
+   671→    const seen = new Map<string, number>();
+   672→    for (const row of rows) {
+   673→      const key = row.map((v) => `${typeof v}:${String(v)}`).join("\u001f");
+   674→      seen.set(key, (seen.get(key) ?? 0) + 1);
+   675→    }
+   676→    let duplicates = 0;
+   677→    for (const count of seen.values()) duplicates += count - 1;
+   678→    duplicateRows = duplicates;
+   679→  }
+   680→
+   681→  const outlierColumns: string[] = [];
+   682→  let outlierWorstName = "";
+   683→  let outlierWorstCount = 0;
+   684→  for (const col of profile.columns) {
+   685→    const count = col.outlierCount ?? 0;
+   686→    const percent = col.outlierPercent ?? 0;
+   687→    if (count > 0 && percent >= 0.5) {
+   688→      outlierColumns.push(col.name);
+   689→      if (count > outlierWorstCount) {
+   690→        outlierWorstName = col.name;
+   691→        outlierWorstCount = count;
+   692→      }
+   693→    }
+   694→  }
+   695→
+   696→  const notes: string[] = [];
+   697→  const columnsWithMissing = profile.columns.filter((col) => col.nulls > 0);
+   698→  if (columnsWithMissing.length > 0 && missingCells > 0) {
+   699→    const worst = columnsWithMissing.reduce((a, b) => (b.nulls > a.nulls ? b : a));
+   700→    notes.push(
+   701→      `${columnsWithMissing.length} columns contain missing values (${worst.name} is ${round1((worst.nulls / rowCount) * 100)}% empty)`,
+   702→    );
+   703→  } else {
+   704→    notes.push(`All ${columnCount} columns are fully populated`);
+   705→  }
+   706→  if (duplicateRows === -1) {
+   707→    notes.push("Duplicate-row check skipped — dataset larger than 200,000 rows");
+   708→  } else if (duplicateRows > 0) {
+   709→    notes.push(`${duplicateRows} rows are exact duplicates`);
+   710→  }
+   711→  if (outlierWorstCount > 0) {
+   712→    notes.push(`${outlierWorstName} carries ${outlierWorstCount} outliers beyond 1.5×IQR`);
+   713→  }
+   714→  if (dateColumns.length > 0) {
+   715→    const p = dateColumns[0].profile;
+   716→    if (p !== undefined && p.minDate !== undefined && p.maxDate !== undefined) {
+   717→      notes.push(`Dates span ${p.minDate} → ${p.maxDate} (${daysOfColumn(dateColumns[0]) ?? "?"} days)`);
+   718→    }
+   719→  }
+   720→
+   721→  const quality: DataQualityReport = {
+   722→    totalRows: rowCount,
+   723→    completeRows,
+   724→    duplicateRows,
+   725→    missingCells,
+   726→    missingPercent,
+   727→    outlierColumns,
+   728→    notes: notes.slice(0, MAX_QUALITY_NOTES),
+   729→  };
+   730→
+   731→  return {
+   732→    measures: orderedMeasures.map((ref) => ref.name),
+   733→    dimensions: dimensions.map((ref) => ref.name),
+   734→    dateColumns: dateColumns.map((ref) => ref.name),
+   735→    identifiers: identifiers.map((ref) => ref.name),
+   736→    geography: geography.map((ref) => ref.name),
+   737→    flags: flags.map((ref) => ref.name),
+   738→    kpis: cappedKpis,
+   739→    suggestions: cappedSuggestions,
+   740→    relationships: cappedRelationships,
+   741→    derivedMeasures,
+   742→    dateGrain,
+   743→    quality,
+   744→  };
+   745→}
+   746→

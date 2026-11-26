@@ -1,0 +1,929 @@
+     1→/**
+     2→ * ATELIER — VISUALIZATION ENGINE · LIVE COMPUTE
+     3→ *
+     4→ * Phase 4's deterministic heart for hand-placed elements. A bound element
+     5→ * (KPI card, chart, table, filter) carries a binding; this module computes
+     6→ * its presentational spec — synchronously, from the dataset's rows, with
+     7→ * the active filter controls applied. No engine calls, no async, no AI:
+     8→ * change the measure, the aggregation or a filter and the numbers on the
+     9→ * board recompute deterministically on this device.
+    10→ *
+    11→ * PHASE 5 widens the encoding model: several measures at once, series
+    12→ * split by a colour column, confidence statistics for averages, a second
+    13→ * value axis and a scatter size encoding — still pure, still synchronous.
+    14→ */
+    15→
+    16→import type {
+    17→  AggregateOp,
+    18→  AggregatePoint,
+    19→  CellValue,
+    20→  DateGrain,
+    21→  NumericPresentation,
+    22→} from "@/engines/data/types";
+    23→import type { DatasetRecord } from "@/lib/projects/types";
+    24→import type { ChartBinding, MetricBinding, TableBinding, FilterBinding } from "@/engines/editor/types";
+    25→import type {
+    26→  ChartSpec,
+    27→  HeatmapMatrix,
+    28→  MetricNodeSpec,
+    29→  ScatterPoint,
+    30→  SeriesSpec,
+    31→  TableNodeSpec,
+    32→  TableColumnSpec,
+    33→} from "./types";
+    34→
+    35→/* ------------------------------------------------------------------ *
+    36→ * Rows, filters, and column lookups
+    37→ * ------------------------------------------------------------------ */
+    38→
+    39→/** One active filter: rows must carry `value` in `field` (null = all rows). */
+    40→export interface RowFilter {
+    41→  field: string;
+    42→  value: string | null;
+    43→}
+    44→
+    45→interface ColumnRef {
+    46→  name: string;
+    47→  index: number;
+    48→  type: string;
+    49→  presentation?: NumericPresentation;
+    50→  currencySymbol?: string;
+    51→}
+    52→
+    53→function columnMap(ds: DatasetRecord): Map<string, ColumnRef> {
+    54→  const map = new Map<string, ColumnRef>();
+    55→  ds.columns.forEach((col, index) => {
+    56→    if (map.has(col.name)) return;
+    57→    const profile = ds.profile.columns[index];
+    58→    map.set(col.name, {
+    59→      name: col.name,
+    60→      index,
+    61→      type: col.type,
+    62→      presentation: profile?.presentation ?? col.presentation,
+    63→      currencySymbol: profile?.currencySymbol ?? col.currencySymbol,
+    64→    });
+    65→  });
+    66→  return map;
+    67→}
+    68→
+    69→function ref(ds: DatasetRecord, name: string | null | undefined): ColumnRef | null {
+    70→  if (!name) return null;
+    71→  return columnMap(ds).get(name) ?? null;
+    72→}
+    73→
+    74→function cellText(v: CellValue): string {
+    75→  if (v === null || v === undefined) return "";
+    76→  if (typeof v === "boolean") return v ? "true" : "false";
+    77→  return String(v);
+    78→}
+    79→
+    80→/** Rows passing every filter whose field belongs to this dataset. */
+    81→function filterRows(ds: DatasetRecord, filters: RowFilter[]): CellValue[][] {
+    82→  const active = filters.filter(
+    83→    (f) => f.value !== null && f.value !== "__all__" && ds.columns.some((c) => c.name === f.field),
+    84→  );
+    85→  if (active.length === 0) return ds.rows;
+    86→  const indices = active.map((f) => {
+    87→    const map = columnMap(ds);
+    88→    return { index: map.get(f.field)?.index ?? -1, value: f.value };
+    89→  });
+    90→  return ds.rows.filter((row) => indices.every(({ index, value }) => index >= 0 && cellText(row[index]) === value));
+    91→}
+    92→
+    93→/* ------------------------------------------------------------------ *
+    94→ * Group aggregation with date grain
+    95→ * ------------------------------------------------------------------ */
+    96→
+    97→const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    98→
+    99→/** Bucket key of an ISO date label under a grain. */
+   100→export function grainKey(label: string, grain: DateGrain): string {
+   101→  if (!/^\d{4}-\d{2}-\d{2}/.test(label)) return label;
+   102→  const y = Number(label.slice(0, 4));
+   103→  const m = Number(label.slice(5, 7));
+   104→  switch (grain) {
+   105→    case "day":
+   106→      return label.slice(0, 10);
+   107→    case "week": {
+   108→      const d = new Date(`${label.slice(0, 10)}T00:00:00`);
+   109→      if (Number.isNaN(d.getTime())) return label.slice(0, 10);
+   110→      const monday = new Date(d);
+   111→      monday.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+   112→      return monday.toISOString().slice(0, 10);
+   113→    }
+   114→    case "month":
+   115→      return label.slice(0, 7);
+   116→    case "quarter":
+   117→      return `${y}-Q${Math.floor((m - 1) / 3) + 1}`;
+   118→    case "year":
+   119→      return String(y);
+   120→  }
+   121→}
+   122→
+   123→/** Human label for a grain key — "2025-03" → "Mar 25". */
+   124→export function grainLabel(key: string): string {
+   125→  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+   126→    return `${MONTHS[Number(key.slice(5, 7)) - 1]} ${Number(key.slice(8, 10))}`;
+   127→  }
+   128→  if (/^\d{4}-\d{2}$/.test(key)) {
+   129→    return `${MONTHS[Number(key.slice(5, 7)) - 1]} ${key.slice(2, 4)}`;
+   130→  }
+   131→  return key;
+   132→}
+   133→
+   134→/** True when a column's values read as dates (its points follow the grain). */
+   135→function temporalColumn(column: ColumnRef, rows: CellValue[][]): boolean {
+   136→  return column.type === "date" || /^\d{4}/.test(cellText(rows[0]?.[column.index] ?? ""));
+   137→}
+   138→
+   139→/** The bucket key of a row's dimension value under the active grain. */
+   140→function bucketLabel(raw: CellValue, temporal: boolean, grain: DateGrain | null | undefined): string {
+   141→  return temporal ? grainKey(typeof raw === "string" ? raw : cellText(raw), grain ?? "month") : cellText(raw);
+   142→}
+   143→
+   144→/** One aggregation bucket: every row counts, finite metric values accumulate. */
+   145→interface BucketAcc {
+   146→  total: number;
+   147→  count: number;
+   148→  min: number;
+   149→  max: number;
+   150→  /** phase 5 — sum of squared finite values (confidence stats) */
+   151→  sumSq: number;
+   152→  /** phase 5 — rows carrying a finite metric value (confidence stats) */
+   153→  finite: number;
+   154→}
+   155→
+   156→/** A fresh bucket accumulator. */
+   157→function emptyAcc(): BucketAcc {
+   158→  return { total: 0, count: 0, min: Infinity, max: -Infinity, sumSq: 0, finite: 0 };
+   159→}
+   160→
+   161→/** Fold one row into a bucket accumulator. */
+   162→function foldRow(acc: BucketAcc, metricIndex: number, row: CellValue[]): void {
+   163→  acc.count += 1;
+   164→  const v = metricIndex >= 0 ? row[metricIndex] : null;
+   165→  if (typeof v === "number" && Number.isFinite(v)) {
+   166→    acc.total += v;
+   167→    acc.min = Math.min(acc.min, v);
+   168→    acc.max = Math.max(acc.max, v);
+   169→    acc.sumSq += v * v;
+   170→    acc.finite += 1;
+   171→  }
+   172→}
+   173→
+   174→/** A bucket's value under an aggregation op. */
+   175→function bucketValue(op: AggregateOp, acc: BucketAcc, metricIndex: number): number {
+   176→  switch (op) {
+   177→    case "avg":
+   178→      return acc.count > 0 && metricIndex >= 0 ? acc.total / acc.count : 0;
+   179→    case "min":
+   180→      return acc.min === Infinity ? 0 : acc.min;
+   181→    case "max":
+   182→      return acc.max === -Infinity ? 0 : acc.max;
+   183→    case "count":
+   184→      return acc.count;
+   185→    default:
+   186→      return metricIndex >= 0 ? acc.total : acc.count;
+   187→  }
+   188→}
+   189→
+   190→/** Population standard deviation of a bucket's finite values (0 when empty). */
+   191→function sigmaOf(acc: BucketAcc | undefined): number {
+   192→  if (!acc || acc.finite === 0) return 0;
+   193→  const mean = acc.total / acc.finite;
+   194→  return Number(Math.sqrt(Math.max(0, acc.sumSq / acc.finite - mean * mean)).toFixed(4));
+   195→}
+   196→
+   197→/** Confidence stats of one bucket (avg aggregation with a measure). */
+   198→interface BucketStats {
+   199→  sigma: number;
+   200→  count: number;
+   201→}
+   202→
+   203→interface GroupResult {
+   204→  points: AggregatePoint[];
+   205→  /** true when the grouped column was a date (points sort by label) */
+   206→  temporal: boolean;
+   207→  /** phase 5 — per-bucket confidence stats, when averaging a measure */
+   208→  stats?: Map<string, BucketStats>;
+   209→}
+   210→
+   211→function groupAggregate(
+   212→  ds: DatasetRecord,
+   213→  groupColumn: ColumnRef,
+   214→  metricColumn: ColumnRef | null,
+   215→  op: AggregateOp,
+   216→  grain: DateGrain | null | undefined,
+   217→  filters: RowFilter[],
+   218→): GroupResult {
+   219→  const rows = filterRows(ds, filters);
+   220→  const temporal = temporalColumn(groupColumn, rows);
+   221→  const buckets = new Map<string, BucketAcc>();
+   222→  const metricIndex = metricColumn?.index ?? -1;
+   223→
+   224→  for (const row of rows) {
+   225→    const label = bucketLabel(row[groupColumn.index], temporal, grain);
+   226→    if (!label) continue;
+   227→    const acc = buckets.get(label) ?? emptyAcc();
+   228→    foldRow(acc, metricIndex, row);
+   229→    buckets.set(label, acc);
+   230→  }
+   231→
+   232→  const points: AggregatePoint[] = [];
+   233→  const stats = op === "avg" && metricIndex >= 0 ? new Map<string, BucketStats>() : undefined;
+   234→  for (const [label, acc] of buckets) {
+   235→    points.push({ label, value: Number(bucketValue(op, acc, metricIndex).toFixed(4)) });
+   236→    if (stats) stats.set(label, { sigma: sigmaOf(acc), count: acc.finite });
+   237→  }
+   238→
+   239→  if (temporal) {
+   240→    points.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+   241→  }
+   242→  return { points, temporal, stats };
+   243→}
+   244→
+   245→function sortPoints(points: AggregatePoint[], mode: ChartBinding["sort"]): AggregatePoint[] {
+   246→  const sorted = [...points];
+   247→  switch (mode) {
+   248→    case "value-asc":
+   249→      sorted.sort((a, b) => a.value - b.value);
+   250→      break;
+   251→    case "label-asc":
+   252→      sorted.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+   253→      break;
+   254→    case "none":
+   255→      break;
+   256→    default:
+   257→      sorted.sort((a, b) => b.value - a.value);
+   258→  }
+   259→  return sorted;
+   260→}
+   261→
+   262→/** Fold a long tail into "Others" for composition charts. */
+   263→function foldOthers(points: AggregatePoint[], keep: number): AggregatePoint[] {
+   264→  if (points.length <= keep) return points;
+   265→  const head = points.slice(0, keep);
+   266→  const rest = points.slice(keep).reduce((acc, p) => acc + p.value, 0);
+   267→  return [...head, { label: "Others", value: Number(rest.toFixed(4)) }];
+   268→}
+   269→
+   270→/* ------------------------------------------------------------------ *
+   271→ * Phase 5 — series encodings (measures, colour splits, confidence)
+   272→ * ------------------------------------------------------------------ */
+   273→
+   274→/** How many measures one chart may encode at once (series-capable kinds). */
+   275→const MAX_MEASURES = 4;
+   276→/** Colour values kept as their own series before folding into "Others". */
+   277→const MAX_COLOR_SERIES = 6;
+   278→
+   279→/** Phase-5 encoding fields, spread into a series-capable chart's spec. */
+   280→interface SeriesExtras {
+   281→  series: SeriesSpec[];
+   282→  colorField?: string;
+   283→  stack: boolean;
+   284→  dualAxis?: boolean;
+   285→  y2Presentation?: NumericPresentation;
+   286→  y2CurrencySymbol?: string;
+   287→}
+   288→
+   289→/** The binding's measures — deduped against the dataset's number columns, capped at four. */
+   290→function measureColumns(ds: DatasetRecord, b: ChartBinding): ColumnRef[] {
+   291→  const list = b.measures?.length ? b.measures : b.measure ? [b.measure] : [];
+   292→  const seen = new Set<string>();
+   293→  const cols: ColumnRef[] = [];
+   294→  for (const name of list) {
+   295→    if (cols.length >= MAX_MEASURES) break;
+   296→    if (seen.has(name)) continue;
+   297→    const col = ref(ds, name);
+   298→    if (col === null || col.type !== "number") continue;
+   299→    seen.add(name);
+   300→    cols.push(col);
+   301→  }
+   302→  return cols;
+   303→}
+   304→
+   305→/** The phase-5 fields of a series-capable kind — a colour split, or one series per measure. */
+   306→function seriesExtras(
+   307→  ds: DatasetRecord,
+   308→  b: ChartBinding,
+   309→  dimension: ColumnRef,
+   310→  colorColumn: ColumnRef | null,
+   311→  measures: ColumnRef[],
+   312→  points: AggregatePoint[],
+   313→  filters: RowFilter[],
+   314→): SeriesExtras {
+   315→  const counting = b.agg === "count" || measures.length === 0;
+   316→  if (colorColumn) {
+   317→    return {
+   318→      series: colorSeries(ds, b, dimension, colorColumn, counting ? null : measures[0], points, filters),
+   319→      colorField: colorColumn.name,
+   320→      stack: b.stack === true,
+   321→    };
+   322→  }
+   323→  const series = measureSeries(ds, b, dimension, measures, counting, points, filters);
+   324→  const dual = b.dualAxis === true && series.length >= 2;
+   325→  return {
+   326→    series,
+   327→    stack: b.stack === true,
+   328→    ...(dual
+   329→      ? {
+   330→          dualAxis: true,
+   331→          y2Presentation: measures[1]?.presentation,
+   332→          y2CurrencySymbol: measures[1]?.currencySymbol,
+   333→        }
+   334→      : {}),
+   335→  };
+   336→}
+   337→
+   338→/** One series per bound measure, aligned to the kept category points. */
+   339→function measureSeries(
+   340→  ds: DatasetRecord,
+   341→  b: ChartBinding,
+   342→  dimension: ColumnRef,
+   343→  measures: ColumnRef[],
+   344→  counting: boolean,
+   345→  points: AggregatePoint[],
+   346→  filters: RowFilter[],
+   347→): SeriesSpec[] {
+   348→  if (counting) {
+   349→    return [{ name: "Rows", values: points.map((p) => p.value), axis: 0 }];
+   350→  }
+   351→  const dual = b.dualAxis === true && measures.length >= 2;
+   352→  return measures.map((m, i) => {
+   353→    const { points: own, stats } = groupAggregate(ds, dimension, m, b.agg, b.dateGrain, filters);
+   354→    const byLabel = new Map(own.map((p) => [p.label, p.value] as const));
+   355→    const series: SeriesSpec = {
+   356→      name: m.name,
+   357→      values: points.map((p) => byLabel.get(p.label) ?? null),
+   358→      axis: i >= 1 && dual ? 1 : 0,
+   359→      presentation: m.presentation,
+   360→      currencySymbol: m.currencySymbol,
+   361→    };
+   362→    if (b.agg === "avg" && stats) {
+   363→      series.sigma = points.map((p) => stats.get(p.label)?.sigma ?? 0);
+   364→      series.count = points.map((p) => stats.get(p.label)?.count ?? 0);
+   365→    }
+   366→    return series;
+   367→  });
+   368→}
+   369→
+   370→/** The "Others" buckets of one label — colour values beyond the kept six. */
+   371→function othersAccs(byColor: Map<string, BucketAcc> | undefined, tail: Set<string>): BucketAcc[] {
+   372→  if (byColor === undefined) return [];
+   373→  return [...byColor.entries()].filter(([color]) => tail.has(color)).map(([, acc]) => acc);
+   374→}
+   375→
+   376→/** One series per colour value of the split column, aligned to the kept points. */
+   377→function colorSeries(
+   378→  ds: DatasetRecord,
+   379→  b: ChartBinding,
+   380→  dimension: ColumnRef,
+   381→  colorColumn: ColumnRef,
+   382→  primary: ColumnRef | null,
+   383→  points: AggregatePoint[],
+   384→  filters: RowFilter[],
+   385→): SeriesSpec[] {
+   386→  const rows = filterRows(ds, filters);
+   387→  const temporal = temporalColumn(dimension, rows);
+   388→  const metricIndex = primary?.index ?? -1;
+   389→  const buckets = new Map<string, Map<string, BucketAcc>>();
+   390→
+   391→  for (const row of rows) {
+   392→    const label = bucketLabel(row[dimension.index], temporal, b.dateGrain);
+   393→    if (!label) continue;
+   394→    const color = cellText(row[colorColumn.index]);
+   395→    if (!color) continue;
+   396→    const byColor = buckets.get(label) ?? new Map<string, BucketAcc>();
+   397→    const acc = byColor.get(color) ?? emptyAcc();
+   398→    foldRow(acc, metricIndex, row);
+   399→    byColor.set(color, acc);
+   400→    buckets.set(label, byColor);
+   401→  }
+   402→
+   403→  // rank the colour values by their total of the aggregated primary measure
+   404→  const totals = new Map<string, number>();
+   405→  for (const byColor of buckets.values()) {
+   406→    for (const [color, acc] of byColor) {
+   407→      totals.set(color, (totals.get(color) ?? 0) + bucketValue(b.agg, acc, metricIndex));
+   408→    }
+   409→  }
+   410→  const ranked = [...totals.entries()].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1));
+   411→  const head = ranked.slice(0, MAX_COLOR_SERIES).map(([color]) => color);
+   412→  const tail = new Set(ranked.slice(MAX_COLOR_SERIES).map(([color]) => color));
+   413→  const wantStats = b.agg === "avg" && metricIndex >= 0;
+   414→
+   415→  const series: SeriesSpec[] = head.map((color) => {
+   416→    const spec: SeriesSpec = {
+   417→      name: color,
+   418→      values: points.map((p) => {
+   419→        const acc = buckets.get(p.label)?.get(color);
+   420→        return acc === undefined ? null : Number(bucketValue(b.agg, acc, metricIndex).toFixed(4));
+   421→      }),
+   422→      axis: 0,
+   423→      presentation: primary?.presentation,
+   424→      currencySymbol: primary?.currencySymbol,
+   425→    };
+   426→    if (wantStats) {
+   427→      spec.sigma = points.map((p) => sigmaOf(buckets.get(p.label)?.get(color)));
+   428→      spec.count = points.map((p) => buckets.get(p.label)?.get(color)?.finite ?? 0);
+   429→    }
+   430→    return spec;
+   431→  });
+   432→
+   433→  if (tail.size > 0) {
+   434→    const others: SeriesSpec = {
+   435→      name: "Others",
+   436→      values: points.map((p) => {
+   437→        const accs = othersAccs(buckets.get(p.label), tail);
+   438→        if (accs.length === 0) return null;
+   439→        return Number(accs.reduce((n, acc) => n + bucketValue(b.agg, acc, metricIndex), 0).toFixed(4));
+   440→      }),
+   441→      axis: 0,
+   442→      presentation: primary?.presentation,
+   443→      currencySymbol: primary?.currencySymbol,
+   444→    };
+   445→    if (wantStats) {
+   446→      const sigmas: number[] = [];
+   447→      const counts: number[] = [];
+   448→      for (const p of points) {
+   449→        const pool = emptyAcc();
+   450→        for (const acc of othersAccs(buckets.get(p.label), tail)) {
+   451→          pool.total += acc.total;
+   452→          pool.sumSq += acc.sumSq;
+   453→          pool.finite += acc.finite;
+   454→        }
+   455→        sigmas.push(sigmaOf(pool));
+   456→        counts.push(pool.finite);
+   457→      }
+   458→      others.sigma = sigmas;
+   459→      others.count = counts;
+   460→    }
+   461→    series.push(others);
+   462→  }
+   463→  return series;
+   464→}
+   465→
+   466→/* ------------------------------------------------------------------ *
+   467→ * Charts
+   468→ * ------------------------------------------------------------------ */
+   469→
+   470→/** Does a chart binding have enough wired fields to compute? */
+   471→export function chartBindingComplete(b: ChartBinding | null | undefined): boolean {
+   472→  if (!b) return false;
+   473→  const list = b.measures?.length ? b.measures : b.measure ? [b.measure] : [];
+   474→  if (b.chartKind === "scatter") return Boolean((b.measure || list[0]) && b.xMeasure);
+   475→  if (b.chartKind === "heatmap") return Boolean(b.dimension && b.dimension2 && (b.measure || list[0]));
+   476→  if (b.agg !== "count" && list.length === 0) return false;
+   477→  if (b.chartKind !== "line" && b.chartKind !== "area" && !b.dimension) return false;
+   478→  if ((b.chartKind === "line" || b.chartKind === "area") && !b.dimension) return false;
+   479→  return true;
+   480→}
+   481→
+   482→/** Evenly strided numeric pairs — deterministic coverage of the whole set (raw size when a third column is wired). */
+   483→function stridePairs(rows: CellValue[][], aIndex: number, bIndex: number, sizeIndex: number): ScatterPoint[] {
+   484→  const pairs: ScatterPoint[] = [];
+   485→  for (const row of rows) {
+   486→    const va = row[aIndex];
+   487→    const vb = row[bIndex];
+   488→    if (typeof va === "number" && Number.isFinite(va) && typeof vb === "number" && Number.isFinite(vb)) {
+   489→      if (sizeIndex >= 0) {
+   490→        const vs = row[sizeIndex];
+   491→        if (typeof vs === "number" && Number.isFinite(vs)) pairs.push({ x: va, y: vb, size: vs });
+   492→      } else {
+   493→        pairs.push({ x: va, y: vb });
+   494→      }
+   495→    }
+   496→  }
+   497→  const step = Math.max(1, Math.ceil(pairs.length / 600));
+   498→  if (step === 1) return pairs;
+   499→  const strided: ScatterPoint[] = [];
+   500→  for (let i = 0; i < pairs.length; i += step) strided.push(pairs[i]);
+   501→  return strided;
+   502→}
+   503→
+   504→/** Linearly map each pair's raw size onto 4–18 (8 when the range is flat). */
+   505→function normalizeSizes(points: ScatterPoint[]): ScatterPoint[] {
+   506→  let min = Infinity;
+   507→  let max = -Infinity;
+   508→  let sized = 0;
+   509→  for (const p of points) {
+   510→    if (typeof p.size !== "number" || !Number.isFinite(p.size)) continue;
+   511→    min = Math.min(min, p.size);
+   512→    max = Math.max(max, p.size);
+   513→    sized += 1;
+   514→  }
+   515→  if (sized === 0) return points;
+   516→  const span = max - min;
+   517→  return points.map((p) => ({
+   518→    ...p,
+   519→    size: span > 0 && typeof p.size === "number" ? 4 + ((p.size - min) / span) * 14 : 8,
+   520→  }));
+   521→}
+   522→
+   523→const HEAT_ROWS = 8;
+   524→const HEAT_COLS = 12;
+   525→
+   526→function computeHeatmap(
+   527→  ds: DatasetRecord,
+   528→  b: ChartBinding,
+   529→  filters: RowFilter[],
+   530→): { matrix: HeatmapMatrix; temporal: boolean } {
+   531→  const dimA = ref(ds, b.dimension);
+   532→  const dimB = ref(ds, b.dimension2);
+   533→  const metric = ref(ds, b.measure);
+   534→  const rows = filterRows(ds, filters);
+   535→  const cells = new Map<string, number>();
+   536→  const rowTotals = new Map<string, number>();
+   537→  const colTotals = new Map<string, number>();
+   538→  if (dimA && dimB && metric) {
+   539→    for (const row of rows) {
+   540→      const a = cellText(row[dimA.index]);
+   541→      const bc = cellText(row[dimB.index]);
+   542→      const v = row[metric.index];
+   543→      if (!a || !bc || typeof v !== "number" || !Number.isFinite(v)) continue;
+   544→      const key = `${a} ${bc}`;
+   545→      cells.set(key, (cells.get(key) ?? 0) + v);
+   546→      rowTotals.set(a, (rowTotals.get(a) ?? 0) + v);
+   547→      colTotals.set(bc, (colTotals.get(bc) ?? 0) + v);
+   548→    }
+   549→  }
+   550→  const rowKeys = [...rowTotals.entries()]
+   551→    .sort((x, y) => y[1] - x[1])
+   552→    .slice(0, HEAT_ROWS)
+   553→    .map(([k]) => k);
+   554→  const colKeys = [...colTotals.entries()]
+   555→    .sort((x, y) => y[1] - x[1])
+   556→    .slice(0, HEAT_COLS)
+   557→    .map(([k]) => k);
+   558→  const values = rowKeys.map((rk) =>
+   559→    colKeys.map((ck) => {
+   560→      const v = cells.get(`${rk} ${ck}`);
+   561→      return v === undefined ? Number.NaN : Number(v.toFixed(4));
+   562→    }),
+   563→  );
+   564→  return {
+   565→    matrix: { rows: rowKeys, cols: colKeys, values },
+   566→    temporal: false,
+   567→  };
+   568→}
+   569→
+   570→/** Compute the live chart spec of a bound chart element. */
+   571→export function computeChartSpec(
+   572→  ds: DatasetRecord,
+   573→  b: ChartBinding,
+   574→  filters: RowFilter[],
+   575→): ChartSpec {
+   576→  const metric = ref(ds, b.measure);
+   577→  const yPresentation = metric?.presentation;
+   578→  const yCurrencySymbol = metric?.currencySymbol;
+   579→  const measureName = b.measure ?? "Rows";
+   580→  const xMeasure = ref(ds, b.xMeasure);
+   581→
+   582→  if (b.chartKind === "scatter") {
+   583→    const rows = filterRows(ds, filters);
+   584→    const sizeRef = b.sizeBy ? ref(ds, b.sizeBy) : null;
+   585→    const sizeColumn = sizeRef !== null && sizeRef.type === "number" ? sizeRef : null;
+   586→    const sizeIndex = sizeColumn ? sizeColumn.index : -1;
+   587→    const xy = xMeasure && metric
+   588→      ? normalizeSizes(stridePairs(rows, xMeasure.index, metric.index, sizeIndex))
+   589→      : [];
+   590→    return {
+   591→      kind: "scatter",
+   592→      points: [],
+   593→      xy,
+   594→      xLabel: b.xMeasure ?? "X",
+   595→      yLabel: measureName,
+   596→      xPresentation: xMeasure?.presentation,
+   597→      xCurrencySymbol: xMeasure?.currencySymbol,
+   598→      yPresentation,
+   599→      yCurrencySymbol,
+   600→      showLegend: b.showLegend ?? false,
+   601→      showLabels: b.showLabels ?? false,
+   602→      ...(sizeColumn ? { sizeField: sizeColumn.name } : {}),
+   603→    };
+   604→  }
+   605→
+   606→  if (b.chartKind === "heatmap") {
+   607→    const { matrix } = computeHeatmap(ds, b, filters);
+   608→    const dimA = ref(ds, b.dimension);
+   609→    return {
+   610→      kind: "heatmap",
+   611→      points: [],
+   612→      matrix,
+   613→      xLabel: b.dimension2 ?? "",
+   614→      yLabel: dimA ? `${b.dimension} × ${b.dimension2}` : "",
+   615→      yPresentation,
+   616→      yCurrencySymbol,
+   617→      showLegend: b.showLegend ?? true,
+   618→      showLabels: false,
+   619→    };
+   620→  }
+   621→
+   622→  const dimension = ref(ds, b.dimension);
+   623→  if (!dimension) {
+   624→    return {
+   625→      kind: b.chartKind,
+   626→      points: [],
+   627→      xLabel: b.dimension ?? "",
+   628→      yLabel: measureName,
+   629→      yPresentation,
+   630→      yCurrencySymbol,
+   631→      showLegend: b.showLegend ?? false,
+   632→      showLabels: b.showLabels ?? true,
+   633→    };
+   634→  }
+   635→
+   636→  // phase 5 — normalized measures and the colour-split column
+   637→  const measures = measureColumns(ds, b);
+   638→  const primary = b.agg === "count" || measures.length === 0 ? null : measures[0];
+   639→  const seriesKind =
+   640→    b.chartKind === "bar" || b.chartKind === "line" || b.chartKind === "area" || b.chartKind === "hbar";
+   641→  const colorRef = seriesKind && b.colorBy && b.colorBy !== b.dimension ? ref(ds, b.colorBy) : null;
+   642→  const colorColumn = colorRef !== null && colorRef.type === "text" ? colorRef : null;
+   643→
+   644→  const { points, temporal } = groupAggregate(ds, dimension, primary, b.agg, b.dateGrain, filters);
+   645→  const byValue = sortPoints(points, temporal ? "label-asc" : (b.sort ?? "value-desc"));
+   646→
+   647→  switch (b.chartKind) {
+   648→    case "pie":
+   649→      return {
+   650→        kind: "pie",
+   651→        points: foldOthers(byValue, 8),
+   652→        xLabel: b.dimension ?? "",
+   653→        yLabel: measureName,
+   654→        yPresentation,
+   655→        yCurrencySymbol,
+   656→        showLegend: b.showLegend ?? true,
+   657→        showLabels: false,
+   658→      };
+   659→    case "donut":
+   660→      return {
+   661→        kind: "donut",
+   662→        points: foldOthers(byValue, 5),
+   663→        xLabel: b.dimension ?? "",
+   664→        yLabel: measureName,
+   665→        yPresentation,
+   666→        yCurrencySymbol,
+   667→        showLegend: b.showLegend ?? true,
+   668→        showLabels: false,
+   669→      };
+   670→    case "treemap":
+   671→      return {
+   672→        kind: "treemap",
+   673→        points: foldOthers(byValue, b.limit ?? 12),
+   674→        xLabel: b.dimension ?? "",
+   675→        yLabel: measureName,
+   676→        yPresentation,
+   677→        yCurrencySymbol,
+   678→        showLegend: b.showLegend ?? false,
+   679→        showLabels: b.showLabels ?? false,
+   680→      };
+   681→    case "hbar": {
+   682→      const shown = byValue.slice(0, b.limit ?? 10);
+   683→      return {
+   684→        kind: "hbar",
+   685→        points: shown,
+   686→        xLabel: b.dimension ?? "",
+   687→        yLabel: measureName,
+   688→        yPresentation,
+   689→        yCurrencySymbol,
+   690→        showLegend: b.showLegend ?? false,
+   691→        showLabels: b.showLabels ?? true,
+   692→        ...seriesExtras(ds, b, dimension, colorColumn, measures, shown, filters),
+   693→      };
+   694→    }
+   695→    case "line":
+   696→    case "area": {
+   697→      const shown = byValue.slice(0, 400);
+   698→      return {
+   699→        kind: b.chartKind,
+   700→        points: shown,
+   701→        xLabel: b.dimension ?? "",
+   702→        yLabel: measureName,
+   703→        yPresentation,
+   704→        yCurrencySymbol,
+   705→        showLegend: b.showLegend ?? false,
+   706→        showLabels: false,
+   707→        ...seriesExtras(ds, b, dimension, colorColumn, measures, shown, filters),
+   708→      };
+   709→    }
+   710→    default: {
+   711→      const shown = byValue.slice(0, b.limit ?? 12);
+   712→      return {
+   713→        kind: "bar",
+   714→        points: shown,
+   715→        xLabel: b.dimension ?? "",
+   716→        yLabel: measureName,
+   717→        yPresentation,
+   718→        yCurrencySymbol,
+   719→        showLegend: b.showLegend ?? false,
+   720→        showLabels: b.showLabels ?? true,
+   721→        ...seriesExtras(ds, b, dimension, colorColumn, measures, shown, filters),
+   722→      };
+   723→    }
+   724→  }
+   725→}
+   726→
+   727→/* ------------------------------------------------------------------ *
+   728→ * KPI cards
+   729→ * ------------------------------------------------------------------ */
+   730→
+   731→export interface MetricView {
+   732→  value: number | null;
+   733→  presentation?: NumericPresentation;
+   734→  currencySymbol?: string;
+   735→  formula: string;
+   736→  /** quiet caption under the figure */
+   737→  caption?: string;
+   738→  /** sparkline points (oldest → latest), when a date field is bound */
+   739→  trend?: AggregatePoint[];
+   740→  /** period-over-period change, when computable */
+   741→  comparison?: { pct: number; fromLabel: string; toLabel: string; grain: DateGrain };
+   742→}
+   743→
+   744→const GRAIN_NOUN: Record<DateGrain, string> = {
+   745→  day: "day",
+   746→  week: "week",
+   747→  month: "month",
+   748→  quarter: "quarter",
+   749→  year: "year",
+   750→};
+   751→
+   752→/** Compute the live headline figure of a bound KPI element. */
+   753→export function computeMetric(
+   754→  ds: DatasetRecord,
+   755→  b: MetricBinding,
+   756→  filters: RowFilter[],
+   757→): MetricView {
+   758→  const rows = filterRows(ds, filters);
+   759→
+   760→  if (b.mode === "derived") {
+   761→    const num = ref(ds, b.numerator);
+   762→    const den = ref(ds, b.denominator);
+   763→    let value: number | null = null;
+   764→    let formula = "— ÷ —";
+   765→    if (num && den) {
+   766→      let sumN = 0;
+   767→      let sumD = 0;
+   768→      let counted = 0;
+   769→      for (const row of rows) {
+   770→        const vn = row[num.index];
+   771→        const vd = row[den.index];
+   772→        if (typeof vn === "number" && Number.isFinite(vn) && typeof vd === "number" && Number.isFinite(vd)) {
+   773→          sumN += vn;
+   774→          sumD += vd;
+   775→          counted += 1;
+   776→        }
+   777→      }
+   778→      if (sumD !== 0) value = Number(((sumN / sumD) * 100).toFixed(2));
+   779→      formula = `${b.numerator} ÷ ${b.denominator}`;
+   780→      return {
+   781→        value,
+   782→        presentation: "percent",
+   783→        formula,
+   784→        caption: `${counted.toLocaleString()} complete rows`,
+   785→      };
+   786→    }
+   787→    return { value: null, presentation: "percent", formula };
+   788→  }
+   789→
+   790→  if (b.mode === "count" || !b.field) {
+   791→    return {
+   792→      value: rows.length,
+   793→      presentation: "integer",
+   794→      formula: "COUNT rows",
+   795→    };
+   796→  }
+   797→
+   798→  const field = ref(ds, b.field);
+   799→  if (!field) return { value: null, formula: b.field };
+   800→  const agg = b.agg ?? "sum";
+   801→  const label = b.field;
+   802→  let value: number | null = null;
+   803→
+   804→  if (agg === "count-distinct") {
+   805→    const seen = new Set<string>();
+   806→    for (const row of rows) {
+   807→      const v = row[field.index];
+   808→      if (v !== null && v !== undefined) seen.add(cellText(v));
+   809→    }
+   810→    value = seen.size;
+   811→  } else {
+   812→    let total = 0;
+   813→    let count = 0;
+   814→    let min = Infinity;
+   815→    let max = -Infinity;
+   816→    for (const row of rows) {
+   817→      const v = row[field.index];
+   818→      if (typeof v === "number" && Number.isFinite(v)) {
+   819→        total += v;
+   820→        count += 1;
+   821→        min = Math.min(min, v);
+   822→        max = Math.max(max, v);
+   823→      }
+   824→    }
+   825→    if (agg === "sum") value = count > 0 ? total : 0;
+   826→    else if (agg === "avg") value = count > 0 ? total / count : null;
+   827→    else if (agg === "min") value = min === Infinity ? null : min;
+   828→    else if (agg === "max") value = max === -Infinity ? null : max;
+   829→    if (value !== null) value = Number(value.toFixed(4));
+   830→  }
+   831→
+   832→  const formula = `${agg.toUpperCase()}(${label})`;
+   833→  const view: MetricView = {
+   834→    value,
+   835→    presentation: field.presentation,
+   836→    currencySymbol: field.currencySymbol,
+   837→    formula,
+   838→  };
+   839→
+   840→  // Sparkline + period comparison when a date field is wired.
+   841→  const dateField = ref(ds, b.dateField);
+   842→  if (dateField && agg !== "count-distinct") {
+   843→    const grain = b.dateGrain ?? "month";
+   844→    const { points } = groupAggregate(ds, dateField, field, agg as AggregateOp, grain, filters);
+   845→    if (points.length >= 2) {
+   846→      view.trend = points.slice(-24);
+   847→      const last = points[points.length - 1];
+   848→      const prev = points[points.length - 2];
+   849→      if (prev.value !== 0 && Number.isFinite(prev.value) && Number.isFinite(last.value)) {
+   850→        view.comparison = {
+   851→          pct: Number((((last.value - prev.value) / Math.abs(prev.value)) * 100).toFixed(1)),
+   852→          fromLabel: grainLabel(prev.label),
+   853→          toLabel: grainLabel(last.label),
+   854→          grain,
+   855→        };
+   856→      }
+   857→    }
+   858→    view.caption = `${points.length} ${GRAIN_NOUN[grain]} periods`;
+   859→  }
+   860→
+   861→  return view;
+   862→}
+   863→
+   864→/* ------------------------------------------------------------------ *
+   865→ * Tables
+   866→ * ------------------------------------------------------------------ */
+   867→
+   868→export function computeTableSpec(
+   869→  ds: DatasetRecord,
+   870→  b: TableBinding,
+   871→  filters: RowFilter[],
+   872→): TableNodeSpec {
+   873→  const dimension = ref(ds, b.dimension);
+   874→  const measureRefs = b.measures.map((m) => ref(ds, m)).filter((r): r is ColumnRef => r !== null);
+   875→  const perMeasure = measureRefs.map((m) => {
+   876→    if (!dimension) return [] as AggregatePoint[];
+   877→    const { points } = groupAggregate(ds, dimension, m, b.agg, null, filters);
+   878→    return sortPoints(points, "value-desc");
+   879→  });
+   880→  const primary = perMeasure[0] ?? [];
+   881→  const primaryTotal = primary.reduce((acc, p) => acc + p.value, 0);
+   882→  const maps = perMeasure.map((pts) => new Map(pts.map((p) => [p.label, p.value] as const)));
+   883→
+   884→  const columns: TableColumnSpec[] = [
+   885→    { name: b.dimension, align: "left" },
+   886→    ...measureRefs.map((m) => ({
+   887→      name: m.name,
+   888→      presentation: m.presentation,
+   889→      currencySymbol: m.currencySymbol,
+   890→      align: "right" as const,
+   891→    })),
+   892→  ];
+   893→  if (b.showShare !== false && measureRefs.length > 0) {
+   894→    columns.push({ name: "Share", presentation: "percent" as NumericPresentation, align: "right" as const });
+   895→  }
+   896→
+   897→  const rows = primary.slice(0, b.limit).map((p) => {
+   898→    const cells: (number | string | null)[] = [p.label];
+   899→    for (const map of maps) cells.push(map.get(p.label) ?? null);
+   900→    if (b.showShare !== false && measureRefs.length > 0 && primaryTotal > 0) {
+   901→      cells.push(Number(((p.value / primaryTotal) * 100).toFixed(1)));
+   902→    }
+   903→    return cells;
+   904→  });
+   905→
+   906→  return { columns, rows };
+   907→}
+   908→
+   909→/* ------------------------------------------------------------------ *
+   910→ * Filter controls
+   911→ * ------------------------------------------------------------------ */
+   912→
+   913→/** The values a filter control offers — top by frequency, capped at 12. */
+   914→export function computeFilterValues(ds: DatasetRecord, b: FilterBinding): string[] {
+   915→  const field = ref(ds, b.field);
+   916→  if (!field) return [];
+   917→  const counts = new Map<string, number>();
+   918→  for (const row of ds.rows) {
+   919→    const v = row[field.index];
+   920→    if (v === null || v === undefined || v === "") continue;
+   921→    const text = cellText(v);
+   922→    counts.set(text, (counts.get(text) ?? 0) + 1);
+   923→  }
+   924→  return [...counts.entries()]
+   925→    .sort((a, b2) => b2[1] - a[1] || (a[0] < b2[0] ? -1 : 1))
+   926→    .slice(0, 12)
+   927→    .map(([k]) => k);
+   928→}
+   929→

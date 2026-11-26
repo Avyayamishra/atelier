@@ -1,0 +1,884 @@
+     1→/**
+     2→ * ATELIER — VISUALIZATION ENGINE · DASHBOARD COMPOSER
+     3→ *
+     4→ * The deterministic heart of the automatic dashboard generator (phase 3).
+     5→ * It studies the intelligence report of a dataset and SELECTS the elements
+     6→ * a dashboard deserves — KPI cards, a trend, a comparison bar, a top-N
+     7→ * ranking, a composition donut, a correlation scatter, a data table and
+     8→ * an insight card — never blindly: each element is included only when the
+     9→ * data supports it, and every element carries a grounded rationale plus
+    10→ * the question it answers. Skipped elements leave a note.
+    11→ *
+    12→ * All numbers come from the data engine's aggregation interface (DuckDB
+    13→ * when warm, the JS engine otherwise). No AI, no randomness, no clock:
+    14→ * the same dataset always composes the same dashboard. Naming here is a
+    15→ * deterministic fallback only — the language model refines the title as
+    16→ * an advisory step, receiving metadata, never the data.
+    17→ */
+    18→
+    19→import { aggregate, buildIntelligence } from "@/engines/data";
+    20→import type {
+    21→  AggregateOp,
+    22→  AggregatePoint,
+    23→  ColumnProfile,
+    24→  DataColumn,
+    25→  DateGrain,
+    26→  IntelligenceReport,
+    27→  NumericPresentation,
+    28→} from "@/engines/data/types";
+    29→import type { DatasetRecord } from "@/lib/projects/types";
+    30→import { correlationLabel, formatByPresentation, pluralize } from "@/lib/format";
+    31→import type {
+    32→  BlueprintNode,
+    33→  ChartNodeSpec,
+    34→  DashboardBlueprint,
+    35→  DashboardBrief,
+    36→  InsightNodeSpec,
+    37→  MetricNodeSpec,
+    38→  ScatterPoint,
+    39→  TableNodeSpec,
+    40→} from "./types";
+    41→
+    42→/* ------------------------------------------------------------------ *
+    43→ * Constants — the selection policy
+    44→ * ------------------------------------------------------------------ */
+    45→
+    46→/** KPI cards on the headline strip. */
+    47→const KPI_BUDGET = 4;
+    48→/** Comparison dimensions: distinct-value window for a vertical bar. */
+    49→const BAR_MIN_DISTINCT = 2;
+    50→const BAR_MAX_DISTINCT = 12;
+    51→/** Composition dimensions: donut shows at most 6 slices (top 5 + Others). */
+    52→const DONUT_MAX_SLICES = 6;
+    53→/** Long-tail dimensions: distinct-value window for a top-N ranking. */
+    54→const HBAR_MIN_DISTINCT = 13;
+    55→const HBAR_MAX_DISTINCT = 300;
+    56→/** Ranking length for the top-N horizontal bars. */
+    57→const HBAR_TOP_N = 10;
+    58→/** Rows shown in the best-performers table. */
+    59→const TABLE_ROWS = 8;
+    60→/** Measures shown beside the ranking column in the table. */
+    61→const TABLE_MEASURES = 3;
+    62→/** Minimum |Pearson r| for a scatter to earn its place. */
+    63→const SCATTER_MIN_R = 0.55;
+    64→/** Scatter pairs plotted (evenly strided — deterministic coverage). */
+    65→const SCATTER_MAX_POINTS = 600;
+    66→/** Trend points before the grain coarsens (day → month → quarter → year). */
+    67→const TREND_MAX_POINTS = 48;
+    68→/** Composition decisions kept in the log. */
+    69→const MAX_NOTES = 6;
+    70→
+    71→/** Measures that sound additive are summed; the rest averaged. */
+    72→const ADDITIVE_NAME_RE = /\b(sales|revenue|profit|cost|amount|total|units|quantity|count)\b/i;
+    73→
+    74→const GRAIN_ADJ: Record<DateGrain, string> = {
+    75→  day: "Daily",
+    76→  week: "Weekly",
+    77→  month: "Monthly",
+    78→  quarter: "Quarterly",
+    79→  year: "Yearly",
+    80→};
+    81→
+    82→const GRAIN_NOUN: Record<DateGrain, string> = {
+    83→  day: "day",
+    84→  week: "week",
+    85→  month: "month",
+    86→  quarter: "quarter",
+    87→  year: "year",
+    88→};
+    89→
+    90→/** Grain widening order (the intelligence never emits "week"). */
+    91→const NEXT_GRAIN: Partial<Record<DateGrain, DateGrain>> = {
+    92→  day: "month",
+    93→  week: "month",
+    94→  month: "quarter",
+    95→  quarter: "year",
+    96→};
+    97→
+    98→/* ------------------------------------------------------------------ *
+    99→ * Small helpers
+   100→ * ------------------------------------------------------------------ */
+   101→
+   102→interface ColInfo {
+   103→  name: string;
+   104→  index: number;
+   105→  profile?: ColumnProfile;
+   106→  presentation?: NumericPresentation;
+   107→  currencySymbol?: string;
+   108→}
+   109→
+   110→/** Name-keyed column lookup (first occurrence wins, like the engines). */
+   111→function columnMap(ds: DatasetRecord): Map<string, ColInfo> {
+   112→  const map = new Map<string, ColInfo>();
+   113→  ds.columns.forEach((col: DataColumn, index: number) => {
+   114→    if (map.has(col.name)) return;
+   115→    map.set(col.name, {
+   116→      name: col.name,
+   117→      index,
+   118→      profile: ds.profile.columns[index],
+   119→      presentation: ds.profile.columns[index]?.presentation ?? col.presentation,
+   120→      currencySymbol: ds.profile.columns[index]?.currencySymbol ?? col.currencySymbol,
+   121→    });
+   122→  });
+   123→  return map;
+   124→}
+   125→
+   126→async function aggregateBy(
+   127→  ds: DatasetRecord,
+   128→  groupBy: string,
+   129→  metric: string | null,
+   130→  op: AggregateOp,
+   131→  limit: number,
+   132→): Promise<AggregatePoint[]> {
+   133→  return aggregate({
+   134→    rows: ds.rows,
+   135→    columns: ds.columns,
+   136→    groupBy,
+   137→    metric,
+   138→    op,
+   139→    limit,
+   140→    datasetId: ds.id,
+   141→  });
+   142→}
+   143→
+   144→/** "2025-03-03" → grain bucket key ("2025-03", "2025-Q1", "2025"). */
+   145→function bucketKey(label: string, grain: DateGrain): string {
+   146→  switch (grain) {
+   147→    case "day":
+   148→    case "week":
+   149→      return label;
+   150→    case "month":
+   151→      return label.slice(0, 7);
+   152→    case "quarter": {
+   153→      const year = Number(label.slice(0, 4));
+   154→      const month = Number(label.slice(5, 7));
+   155→      if (!Number.isFinite(year) || !Number.isFinite(month)) return label.slice(0, 4);
+   156→      return `${year}-Q${Math.floor((month - 1) / 3) + 1}`;
+   157→    }
+   158→    default:
+   159→      return label.slice(0, 4);
+   160→  }
+   161→}
+   162→
+   163→function bucketise(
+   164→  points: AggregatePoint[],
+   165→  grain: DateGrain,
+   166→  mode: "sum" | "mean",
+   167→): AggregatePoint[] {
+   168→  const buckets = new Map<string, { total: number; n: number }>();
+   169→  for (const p of points) {
+   170→    const key = bucketKey(p.label, grain);
+   171→    const acc = buckets.get(key) ?? { total: 0, n: 0 };
+   172→    acc.total += p.value;
+   173→    acc.n += 1;
+   174→    buckets.set(key, acc);
+   175→  }
+   176→  return [...buckets.entries()]
+   177→    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+   178→    .map(([label, acc]) => ({
+   179→      label,
+   180→      value: mode === "sum" ? acc.total : acc.total / acc.n,
+   181→    }));
+   182→}
+   183→
+   184→/** Evenly strided numeric pairs — deterministic coverage of the whole set. */
+   185→function stridePairs(
+   186→  rows: DatasetRecord["rows"],
+   187→  aIndex: number,
+   188→  bIndex: number,
+   189→): ScatterPoint[] {
+   190→  const pairs: ScatterPoint[] = [];
+   191→  for (let i = 0; i < rows.length; i++) {
+   192→    const va = rows[i][aIndex] ?? null;
+   193→    const vb = rows[i][bIndex] ?? null;
+   194→    if (
+   195→      typeof va === "number" &&
+   196→      Number.isFinite(va) &&
+   197→      typeof vb === "number" &&
+   198→      Number.isFinite(vb)
+   199→    ) {
+   200→      pairs.push({ x: va, y: vb });
+   201→    }
+   202→  }
+   203→  const step = Math.max(1, Math.ceil(pairs.length / SCATTER_MAX_POINTS));
+   204→  if (step === 1) return pairs;
+   205→  const strided: ScatterPoint[] = [];
+   206→  for (let i = 0; i < pairs.length; i += step) strided.push(pairs[i]);
+   207→  return strided;
+   208→}
+   209→
+   210→/** Share of a value within a total, as "32.4%". */
+   211→function sharePct(value: number, total: number): string {
+   212→  if (!Number.isFinite(total) || total === 0) return "0%";
+   213→  return `${Math.round((value / total) * 1000) / 10}%`;
+   214→}
+   215→
+   216→/** Formatted value honouring the measure's presentation. */
+   217→function fmt(
+   218→  value: number,
+   219→  presentation?: NumericPresentation,
+   220→  currencySymbol?: string,
+   221→): string {
+   222→  return formatByPresentation(value, presentation, currencySymbol);
+   223→}
+   224→
+   225→/* ------------------------------------------------------------------ *
+   226→ * KPI selection
+   227→ * ------------------------------------------------------------------ */
+   228→
+   229→const DERIVED_QUESTIONS: Record<string, string> = {
+   230→  "Profit margin": "What share of revenue is kept as profit?",
+   231→  "Gross margin": "What is left after cost of sales?",
+   232→  "Average order value": "What is a typical order worth?",
+   233→  "Return on cost": "What does each unit of cost return?",
+   234→};
+   235→
+   236→function selectKpis(
+   237→  report: IntelligenceReport,
+   238→  ds: DatasetRecord,
+   239→  cols: Map<string, ColInfo>,
+   240→): BlueprintNode[] {
+   241→  const measureKpis = report.kpis.filter((k) => k.agg === "sum" || k.agg === "avg");
+   242→  const derivedKpis = report.kpis.filter((k) => k.agg === "derived");
+   243→  const recordsKpi = report.kpis.find((k) => k.agg === "count");
+   244→
+   245→  const chosen = measureKpis.slice(0, 3);
+   246→  for (const k of derivedKpis) {
+   247→    if (chosen.length >= KPI_BUDGET) break;
+   248→    chosen.push(k);
+   249→  }
+   250→  if (chosen.length < KPI_BUDGET && recordsKpi) chosen.push(recordsKpi);
+   251→  for (const k of measureKpis.slice(3)) {
+   252→    if (chosen.length >= KPI_BUDGET) break;
+   253→    chosen.push(k);
+   254→  }
+   255→  const final = chosen.slice(0, KPI_BUDGET);
+   256→  if (final.length === 0) return [];
+   257→
+   258→  const span = Math.max(3, Math.floor(12 / final.length));
+   259→  return final.map((kpi): BlueprintNode => {
+   260→    const col = kpi.column ? cols.get(kpi.column) : undefined;
+   261→    let caption: string | undefined;
+   262→    if (kpi.agg === "count") {
+   263→      caption = `${ds.columns.length} columns`;
+   264→    } else if (kpi.agg === "derived") {
+   265→      caption =
+   266→        report.derivedMeasures.find((m) => m.name === kpi.label)?.note ?? kpi.formula;
+   267→    } else if (kpi.agg === "avg" && col?.profile) {
+   268→      const min = col.profile.min;
+   269→      const max = col.profile.max;
+   270→      caption =
+   271→        min !== undefined && max !== undefined
+   272→          ? `min ${fmt(min, kpi.presentation, kpi.currencySymbol)} · max ${fmt(
+   273→              max,
+   274→              kpi.presentation,
+   275→              kpi.currencySymbol,
+   276→            )}`
+   277→          : undefined;
+   278→    } else if (col?.profile) {
+   279→      const mean = col.profile.mean;
+   280→      caption =
+   281→        mean !== undefined
+   282→          ? `avg ${fmt(mean, kpi.presentation, kpi.currencySymbol)} · ${pluralize(
+   283→              ds.rowCount,
+   284→              "row",
+   285→            )}`
+   286→          : kpi.formula;
+   287→    }
+   288→    const spec: MetricNodeSpec = {
+   289→      label: kpi.label,
+   290→      value: kpi.value,
+   291→      presentation: kpi.presentation,
+   292→      currencySymbol: kpi.currencySymbol,
+   293→      formula: kpi.formula,
+   294→      caption,
+   295→    };
+   296→    const question =
+   297→      kpi.agg === "derived"
+   298→        ? (DERIVED_QUESTIONS[kpi.label] ?? "How efficient is the operation?")
+   299→        : kpi.agg === "count"
+   300→          ? "How many records does the dataset hold?"
+   301→          : kpi.agg === "sum"
+   302→            ? `What did ${kpi.column} total across the dataset?`
+   303→            : `What is the typical ${kpi.column}?`;
+   304→    const rationale =
+   305→      kpi.agg === "count"
+   306→        ? "Row count of the dataset — the denominator behind every rate on this board."
+   307→        : kpi.agg === "derived"
+   308→          ? `${kpi.formula} — computed deterministically from your columns; the headline efficiency figure.`
+   309→          : `${kpi.formula} over ${pluralize(ds.rowCount, "row")}${
+   310→              measureKpis.indexOf(kpi) === 0 ? " — the top-ranked measure in the study" : ""
+   311→            }.`;
+   312→    return { id: kpi.id, kind: "metric", title: kpi.label, span, spec, rationale, question };
+   313→  });
+   314→}
+   315→
+   316→/* ------------------------------------------------------------------ *
+   317→ * The composer
+   318→ * ------------------------------------------------------------------ */
+   319→
+   320→/**
+   321→ * Compose the automatic dashboard of a dataset: selects elements from
+   322→ * the deterministic intelligence study, computes their data through the
+   323→ * data engine, and explains every inclusion (and every skip).
+   324→ */
+   325→export async function composeDashboard(ds: DatasetRecord): Promise<DashboardBlueprint> {
+   326→  const report: IntelligenceReport =
+   327→    ds.intelligence ?? buildIntelligence(ds.profile, ds.columns, ds.rows);
+   328→  const cols = columnMap(ds);
+   329→  const notes: string[] = [];
+   330→  const nodes: BlueprintNode[] = [];
+   331→
+   332→  const measureNames = report.measures;
+   333→  const dimensionRefs = [...report.dimensions, ...report.geography];
+   334→
+   335→  const primaryName = measureNames[0] ?? null;
+   336→  const primary = primaryName !== null ? (cols.get(primaryName) ?? null) : null;
+   337→  const metricLabel = primaryName ?? "Rows";
+   338→  const metricPresentation = primary?.presentation;
+   339→  const metricCurrency = primary?.currencySymbol;
+   340→
+   341→  // Nothing to compose at all?
+   342→  if (
+   343→    measureNames.length === 0 &&
+   344→    dimensionRefs.length === 0 &&
+   345→    report.dateColumns.length === 0
+   346→  ) {
+   347→    return {
+   348→      brief: fallbackBrief(ds, report, []),
+   349→      nodes: [],
+   350→      notes: [
+   351→        "No numeric measures, sliceable dimensions or dates were found to compose from.",
+   352→      ],
+   353→      empty: true,
+   354→      emptyReason:
+   355→        "The study found no numeric measures, no sliceable dimensions and no dates — a dashboard needs at least one of these.",
+   356→    };
+   357→  }
+   358→
+   359→  /* -- 1 · KPI cards ------------------------------------------------------ */
+   360→  const kpiNodes = selectKpis(report, ds, cols);
+   361→  nodes.push(...kpiNodes);
+   362→
+   363→  /* -- 2 · Trend over time -------------------------------------------------- */
+   364→  let trendPoints: AggregatePoint[] | null = null;
+   365→  let trendGrain: DateGrain = "month";
+   366→  let trendLabel = "Rows";
+   367→  let trendQuestionLabel = "volume";
+   368→
+   369→  if (report.dateColumns.length > 0) {
+   370→    const dateColName = report.dateColumns[0];
+   371→    const dateInfo = cols.get(dateColName);
+   372→    // Prefer an additive (non-percent) measure for the trend.
+   373→    const trendMeasureName =
+   374→      measureNames.find((name) => cols.get(name)?.presentation !== "percent") ??
+   375→      measureNames[0] ??
+   376→      null;
+   377→    const trendCol = trendMeasureName !== null ? cols.get(trendMeasureName) : undefined;
+   378→    const useAvg =
+   379→      trendMeasureName !== null &&
+   380→      (trendCol?.presentation === "percent" ||
+   381→        ((trendCol?.presentation ?? "decimal") !== "currency" &&
+   382→          !ADDITIVE_NAME_RE.test(trendMeasureName)));
+   383→    const op: AggregateOp = trendMeasureName === null ? "count" : useAvg ? "avg" : "sum";
+   384→    trendLabel = trendMeasureName ?? "Rows";
+   385→    trendQuestionLabel = trendMeasureName ?? "volume";
+   386→    let grain: DateGrain =
+   387→      report.dateGrain?.column === dateColName ? (report.dateGrain.grain ?? "month") : "month";
+   388→
+   389→    try {
+   390→      const raw = await aggregateBy(ds, dateColName, trendMeasureName, op, 100_000);
+   391→      const dated = raw
+   392→        .filter((p) => /^\d{4}/.test(p.label))
+   393→        .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+   394→      if (dated.length >= 2) {
+   395→        let points = bucketise(dated, grain, op === "avg" ? "mean" : "sum");
+   396→        while (points.length > TREND_MAX_POINTS && NEXT_GRAIN[grain] !== undefined) {
+   397→          grain = NEXT_GRAIN[grain] as DateGrain;
+   398→          points = bucketise(dated, grain, op === "avg" ? "mean" : "sum");
+   399→        }
+   400→        if (points.length >= 2) {
+   401→          trendPoints = points;
+   402→          trendGrain = grain;
+   403→          const coarsened =
+   404→            points.length < dated.length && grain !== "day" && grain !== "week";
+   405→          const titleLabel =
+   406→            trendLabel === "Rows" ? "volume" : trendLabel;
+   407→          nodes.push({
+   408→            id: `trend-${ds.id}-${dateColName}`,
+   409→            kind: "chart",
+   410→            title: `${GRAIN_ADJ[grain]}${op === "avg" ? " average" : ""} ${titleLabel}`,
+   411→            span: 8,
+   412→            spec: {
+   413→              chart: {
+   414→                kind: "line",
+   415→                points,
+   416→                xLabel: dateColName,
+   417→                yLabel: trendLabel,
+   418→                yPresentation: trendCol?.presentation,
+   419→                yCurrencySymbol: trendCol?.currencySymbol,
+   420→              },
+   421→            },
+   422→            rationale:
+   423→              `${op === "avg" ? "Average" : op === "count" ? "Count" : "Total"} ${trendLabel} per ${GRAIN_NOUN[grain]} — ` +
+   424→              `${points.length} periods from ${points[0].label} to ${points[points.length - 1].label}` +
+   425→              (coarsened ? `, coarsened from ${dated.length.toLocaleString()} raw dates for readability` : "") +
+   426→              ".",
+   427→            question: `How has ${trendQuestionLabel} moved over time?`,
+   428→          });
+   429→        }
+   430→      }
+   431→    } catch {
+   432→      notes.push("Trend skipped — the aggregation failed on this dataset.");
+   433→    }
+   434→  } else {
+   435→    notes.push("No date column — trend chart skipped.");
+   436→  }
+   437→
+   438→  /* -- 3 · Comparison bar + composition donut ------------------------------- */
+   439→  const dimInfo = (name: string) => {
+   440→    const info = cols.get(name);
+   441→    const distinct = info?.profile?.distinct ?? null;
+   442→    return { name, info, distinct };
+   443→  };
+   444→  type DimRef = { name: string; info: ColInfo; distinct: number };
+   445→  const asDim = (d: { name: string; info?: ColInfo; distinct: number | null }): d is DimRef =>
+   446→    d.info !== undefined && d.distinct !== null;
+   447→
+   448→  const geoCandidates = report.geography
+   449→    .map(dimInfo)
+   450→    .filter(asDim)
+   451→    .filter((d) => d.distinct >= BAR_MIN_DISTINCT && d.distinct <= BAR_MAX_DISTINCT);
+   452→  const nonGeoCandidates = report.dimensions
+   453→    .map(dimInfo)
+   454→    .filter(asDim)
+   455→    .filter((d) => d.distinct >= BAR_MIN_DISTINCT && d.distinct <= BAR_MAX_DISTINCT)
+   456→    .sort(
+   457→      (a, b) =>
+   458→        Math.abs(a.distinct - 6) - Math.abs(b.distinct - 6) ||
+   459→        (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+   460→    );
+   461→
+   462→  let barDim: DimRef | null = null;
+   463→  let donutDim: DimRef | null = null;
+   464→  if (geoCandidates.length > 0) {
+   465→    // Geography composes best as a share-of-total donut.
+   466→    donutDim = geoCandidates[0];
+   467→    barDim = nonGeoCandidates[0] ?? null;
+   468→    if (barDim === null && geoCandidates.length > 1) {
+   469→      barDim = geoCandidates.find((g) => g.name !== donutDim?.name) ?? null;
+   470→    }
+   471→  } else if (nonGeoCandidates.length > 0) {
+   472→    donutDim = nonGeoCandidates.find((d) => d.distinct <= DONUT_MAX_SLICES) ?? null;
+   473→    barDim = nonGeoCandidates.find((d) => d.name !== donutDim?.name) ?? null;
+   474→    if (nonGeoCandidates.length === 1) {
+   475→      // One dimension only: the comparison bar is the more informative form.
+   476→      barDim = nonGeoCandidates[0];
+   477→      donutDim = null;
+   478→    }
+   479→  }
+   480→
+   481→  let barPoints: AggregatePoint[] | null = null;
+   482→  let donutPoints: AggregatePoint[] | null = null;
+   483→  let leaderDim: DimRef | null = null;
+   484→
+   485→  if (barDim !== null) {
+   486→    try {
+   487→      const points = await aggregateBy(
+   488→        ds,
+   489→        barDim.name,
+   490→        primaryName,
+   491→        primaryName !== null ? "sum" : "count",
+   492→        BAR_MAX_DISTINCT + 1,
+   493→      );
+   494→      if (points.length >= 2) {
+   495→        const total = points.reduce((acc, p) => acc + p.value, 0);
+   496→        barPoints = points;
+   497→        leaderDim = barDim;
+   498→        nodes.push({
+   499→          id: `bar-${ds.id}-${barDim.name}`,
+   500→          kind: "chart",
+   501→          title: `${metricLabel} by ${barDim.name}`,
+   502→          span: 4,
+   503→          spec: {
+   504→            chart: {
+   505→              kind: "bar",
+   506→              points,
+   507→              xLabel: barDim.name,
+   508→              yLabel: metricLabel,
+   509→              yPresentation: metricPresentation,
+   510→              yCurrencySymbol: metricCurrency,
+   511→            },
+   512→          },
+   513→          rationale:
+   514→            `Totals of ${metricLabel} across ${barDim.distinct} values of ${barDim.name} — ` +
+   515→            `${points[0].label} leads with ${sharePct(points[0].value, total)} of the total.`,
+   516→          question: `Which ${barDim.name} performs best on ${metricLabel}?`,
+   517→        });
+   518→      }
+   519→    } catch {
+   520→      notes.push(`Bar chart on ${barDim.name} skipped — the aggregation failed.`);
+   521→    }
+   522→  }
+   523→
+   524→  if (donutDim !== null) {
+   525→    try {
+   526→      const points = await aggregateBy(
+   527→        ds,
+   528→        donutDim.name,
+   529→        primaryName,
+   530→        primaryName !== null ? "sum" : "count",
+   531→        BAR_MAX_DISTINCT + 1,
+   532→      );
+   533→      if (points.length >= 2) {
+   534→        const total = points.reduce((acc, p) => acc + p.value, 0);
+   535→        donutPoints = points;
+   536→        if (leaderDim === null) leaderDim = donutDim;
+   537→        const shown =
+   538→          points.length > DONUT_MAX_SLICES
+   539→            ? [
+   540→                ...points.slice(0, DONUT_MAX_SLICES - 1),
+   541→                {
+   542→                  label: "Others",
+   543→                  value: points
+   544→                    .slice(DONUT_MAX_SLICES - 1)
+   545→                    .reduce((acc, p) => acc + p.value, 0),
+   546→                },
+   547→              ]
+   548→            : points;
+   549→        nodes.push({
+   550→          id: `donut-${ds.id}-${donutDim.name}`,
+   551→          kind: "chart",
+   552→          title: `Share of ${metricLabel} by ${donutDim.name}`,
+   553→          span: 4,
+   554→          spec: {
+   555→            chart: {
+   556→              kind: "donut",
+   557→              points: shown,
+   558→              xLabel: donutDim.name,
+   559→              yLabel: metricLabel,
+   560→              yPresentation: metricPresentation,
+   561→              yCurrencySymbol: metricCurrency,
+   562→            },
+   563→          },
+   564→          rationale:
+   565→            `${metricLabel} split across ${donutDim.distinct} values of ${donutDim.name}` +
+   566→            (points.length > DONUT_MAX_SLICES
+   567→              ? ` (top ${DONUT_MAX_SLICES - 1} shown, the rest folded into “Others”)`
+   568→              : "") +
+   569→            `; ${points[0].label} alone carries ${sharePct(points[0].value, total)}.`,
+   570→          question: `Where is ${metricLabel} concentrated?`,
+   571→        });
+   572→      }
+   573→    } catch {
+   574→      notes.push(`Donut on ${donutDim.name} skipped — the aggregation failed.`);
+   575→    }
+   576→  }
+   577→
+   578→  if (barDim === null && donutDim === null && dimensionRefs.length > 0) {
+   579→    notes.push("No dimension between 2–12 values — comparison bar and donut skipped.");
+   580→  } else if (barDim !== null && donutDim === null && geoCandidates.length === 0 && nonGeoCandidates.length === 1) {
+   581→    notes.push(
+   582→      `Only one comparable dimension (${barDim.name}) — the composition donut was skipped to avoid repeating the bar.`,
+   583→    );
+   584→  }
+   585→
+   586→  /* -- 4 · Top-N ranking (long-tail dimension) -------------------------------- */
+   587→  const hbarCandidate = dimensionRefs
+   588→    .map(dimInfo)
+   589→    .filter(asDim)
+   590→    .filter((d) => d.distinct >= HBAR_MIN_DISTINCT && d.distinct <= HBAR_MAX_DISTINCT)
+   591→    .sort((a, b) => b.distinct - a.distinct || (a.name < b.name ? -1 : 1))[0] ?? null;
+   592→
+   593→  let hbarDim: DimRef | null = hbarCandidate;
+   594→  if (hbarDim !== null && (hbarDim.name === barDim?.name || hbarDim.name === donutDim?.name)) {
+   595→    hbarDim = null; // the bar or donut already covers this dimension
+   596→  }
+   597→
+   598→  if (hbarDim !== null) {
+   599→    try {
+   600→      const points = await aggregateBy(ds, hbarDim.name, primaryName, "sum", HBAR_MAX_DISTINCT);
+   601→      if (points.length >= 2) {
+   602→        const total = points.reduce((acc, p) => acc + p.value, 0);
+   603→        const top = points.slice(0, HBAR_TOP_N);
+   604→        const covered = top.reduce((acc, p) => acc + p.value, 0);
+   605→        nodes.push({
+   606→          id: `hbar-${ds.id}-${hbarDim.name}`,
+   607→          kind: "chart",
+   608→          title: `Top ${top.length} ${hbarDim.name} by ${metricLabel}`,
+   609→          span: 4,
+   610→          spec: {
+   611→            chart: {
+   612→              kind: "hbar",
+   613→              points: top,
+   614→              xLabel: hbarDim.name,
+   615→              yLabel: metricLabel,
+   616→              yPresentation: metricPresentation,
+   617→              yCurrencySymbol: metricCurrency,
+   618→            },
+   619→          },
+   620→          rationale:
+   621→            `The ${top.length} highest ${hbarDim.name} by total ${metricLabel} out of ${hbarDim.distinct} — ` +
+   622→            `together ${sharePct(covered, total)} of everything; ${top[0].label} alone is ${fmt(
+   623→              top[0].value,
+   624→              metricPresentation,
+   625→              metricCurrency,
+   626→            )}.`,
+   627→          question: `Which ${hbarDim.name} are the strongest performers?`,
+   628→        });
+   629→      }
+   630→    } catch {
+   631→      notes.push(`Top-10 ranking on ${hbarDim.name} skipped — the aggregation failed.`);
+   632→    }
+   633→  } else if (dimensionRefs.every((n) => (cols.get(n)?.profile?.distinct ?? 0) < HBAR_MIN_DISTINCT)) {
+   634→    notes.push("No dimension with 13–300 values — top-10 ranking skipped.");
+   635→  }
+   636→
+   637→  /* -- 5 · Correlation scatter ----------------------------------------------- */
+   638→  const corr = report.relationships
+   639→    .filter(
+   640→      (r) =>
+   641→        r.type === "measure-measure" &&
+   642→        r.correlation !== undefined &&
+   643→        Math.abs(r.correlation) >= SCATTER_MIN_R,
+   644→    )
+   645→    .sort((a, b) => Math.abs(b.correlation ?? 0) - Math.abs(a.correlation ?? 0))[0];
+   646→
+   647→  if (corr !== undefined) {
+   648→    const aInfo = cols.get(corr.a);
+   649→    const bInfo = cols.get(corr.b);
+   650→    if (aInfo !== undefined && bInfo !== undefined) {
+   651→      const pairs = stridePairs(ds.rows, aInfo.index, bInfo.index);
+   652→      if (pairs.length >= 4) {
+   653→        const r = corr.correlation ?? 0;
+   654→        nodes.push({
+   655→          id: `scatter-${ds.id}-${corr.a}-${corr.b}`,
+   656→          kind: "chart",
+   657→          title: `${corr.a} vs ${corr.b}`,
+   658→          span: 4,
+   659→          spec: {
+   660→            chart: {
+   661→              kind: "scatter",
+   662→              points: [],
+   663→              xy: pairs,
+   664→              xLabel: corr.a,
+   665→              yLabel: corr.b,
+   666→              xPresentation: aInfo.presentation,
+   667→              xCurrencySymbol: aInfo.currencySymbol,
+   668→              yPresentation: bInfo.presentation,
+   669→              yCurrencySymbol: bInfo.currencySymbol,
+   670→            },
+   671→          },
+   672→          rationale:
+   673→            `Pearson r = ${r} over ${pluralize(pairs.length, "paired row")} — a ${correlationLabel(r)} ` +
+   674→            `${r > 0 ? "positive" : "negative"} relationship, computed on-device; ${pairs.length} evenly-spaced points plotted.`,
+   675→          question: `Do ${corr.a} and ${corr.b} rise and fall together?`,
+   676→        });
+   677→      }
+   678→    }
+   679→  } else if (measureNames.length >= 2) {
+   680→    notes.push(`No measure pair with |r| ≥ ${SCATTER_MIN_R} — scatter skipped.`);
+   681→  }
+   682→
+   683→  /* -- 6 · Best-performers table ----------------------------------------------- */
+   684→  const tableDim = hbarDim;
+   685→  if (tableDim !== null && measureNames.length >= 2) {
+   686→    try {
+   687→      const measureCols = measureNames
+   688→        .slice(0, TABLE_MEASURES)
+   689→        .map((name) => ({ name, info: cols.get(name) }))
+   690→        .filter((m): m is { name: string; info: ColInfo } => m.info !== undefined);
+   691→      const perMeasure = await Promise.all(
+   692→        measureCols.map((m) =>
+   693→          aggregateBy(ds, tableDim.name, m.name, "sum", HBAR_MAX_DISTINCT).catch(
+   694→            () => [] as AggregatePoint[],
+   695→          ),
+   696→        ),
+   697→      );
+   698→      const maps = perMeasure.map((points) => new Map(points.map((p) => [p.label, p.value] as const)));
+   699→      const primaryTotal = perMeasure[0]?.reduce((acc, p) => acc + p.value, 0) ?? 0;
+   700→      const ranked = (perMeasure[0] ?? [])
+   701→        .slice()
+   702→        .sort((a, b) => b.value - a.value)
+   703→        .slice(0, TABLE_ROWS)
+   704→        .map((p) => ({
+   705→          label: p.label,
+   706→          values: maps.map((m) => m.get(p.label) ?? null) as (number | null)[],
+   707→          share: primaryTotal > 0 ? (p.value / primaryTotal) * 100 : 0,
+   708→        }));
+   709→      if (ranked.length >= 3) {
+   710→        const covered = ranked.reduce((acc, r) => acc + r.share, 0);
+   711→        const tableSpec: TableNodeSpec = {
+   712→          columns: [
+   713→            { name: tableDim.name, align: "left" },
+   714→            ...measureCols.map((m) => ({
+   715→              name: m.name,
+   716→              presentation: m.info.presentation,
+   717→              currencySymbol: m.info.currencySymbol,
+   718→              align: "right" as const,
+   719→            })),
+   720→            { name: "Share", presentation: "percent" as NumericPresentation, align: "right" as const },
+   721→          ],
+   722→          rows: ranked.map((r) => [
+   723→            r.label,
+   724→            ...r.values,
+   725→            Math.round(r.share * 10) / 10,
+   726→          ]),
+   727→        };
+   728→        nodes.push({
+   729→          id: `table-${ds.id}-${tableDim.name}`,
+   730→          kind: "table",
+   731→          title: `Best-performing ${tableDim.name}`,
+   732→          span: 8,
+   733→          spec: tableSpec,
+   734→          rationale:
+   735→            `The top ${ranked.length} ${tableDim.name} by ${measureCols[0]?.name ?? metricLabel} — covering ` +
+   736→            `${Math.round(covered * 10) / 10}% of the total — with ${measureCols
+   737→              .map((m) => m.name)
+   738→              .join(", ")} alongside for comparison.`,
+   739→          question: `Which ${tableDim.name} earn the most — and how do the measures compare?`,
+   740→        });
+   741→      }
+   742→    } catch {
+   743→      notes.push("Data table skipped — the aggregation failed.");
+   744→    }
+   745→  } else if (tableDim === null && measureNames.length >= 2) {
+   746→    notes.push("Data table needs a long-tail dimension (13–300 values) — skipped.");
+   747→  }
+   748→
+   749→  /* -- 7 · Insight card --------------------------------------------------------- */
+   750→  const insightLines: string[] = [];
+   751→  const leaderPoints = barPoints ?? donutPoints;
+   752→  if (leaderPoints !== null && leaderDim !== null && leaderPoints.length >= 2) {
+   753→    const total = leaderPoints.reduce((acc, p) => acc + p.value, 0);
+   754→    const [first, second] = leaderPoints;
+   755→    const lead = `${first.label} leads ${leaderDim.name} with ${fmt(
+   756→      first.value,
+   757→      metricPresentation,
+   758→      metricCurrency,
+   759→    )} — ${sharePct(first.value, total)} of total ${metricLabel}`;
+   760→    const ratio = second !== undefined && second.value !== 0 ? first.value / second.value : null;
+   761→    insightLines.push(
+   762→      ratio !== null && ratio >= 1.2
+   763→        ? `${lead}, ${Math.round(ratio * 10) / 10}× the runner-up.`
+   764→        : `${lead}.`,
+   765→    );
+   766→  }
+   767→  if (trendPoints !== null && trendPoints.length >= 2) {
+   768→    const first = trendPoints[0];
+   769→    const last = trendPoints[trendPoints.length - 1];
+   770→    if (first.value !== 0 && Number.isFinite(first.value)) {
+   771→      const change = ((last.value - first.value) / Math.abs(first.value)) * 100;
+   772→      if (Math.abs(change) >= 1) {
+   773→        insightLines.push(
+   774→          `${trendQuestionLabel} ${change > 0 ? "rose" : "fell"} ${Math.abs(
+   775→            Math.round(change * 10) / 10,
+   776→          )}% from ${first.label} to ${last.label} across ${trendPoints.length} ${GRAIN_NOUN[trendGrain]} periods.`,
+   777→        );
+   778→      }
+   779→    }
+   780→  }
+   781→  if (corr !== undefined && corr.correlation !== undefined) {
+   782→    insightLines.push(
+   783→      `${corr.a} and ${corr.b} move ${corr.correlation > 0 ? "together" : "in opposite directions"} (r = ${corr.correlation}).`,
+   784→    );
+   785→  }
+   786→  if (insightLines.length < 3 && report.derivedMeasures.length > 0) {
+   787→    const derived = report.derivedMeasures[0];
+   788→    insightLines.push(
+   789→      `${derived.name} stands at ${fmt(derived.value, derived.presentation, derived.currencySymbol)} (${derived.formula}).`,
+   790→    );
+   791→  }
+   792→  if (insightLines.length > 0) {
+   793→    const spec: InsightNodeSpec = {
+   794→      heading: "What stands out",
+   795→      lines: insightLines.slice(0, 3),
+   796→    };
+   797→    nodes.push({
+   798→      id: `insight-${ds.id}`,
+   799→      kind: "text",
+   800→      title: "What stands out",
+   801→      span: 4,
+   802→      spec,
+   803→      rationale:
+   804→        "Sentences computed deterministically from the aggregates on this board — leaders, direction of travel, relationships. No estimates.",
+   805→      question: "What should the reader take away first?",
+   806→    });
+   807→  }
+   808→
+   809→  /* -- empty guard --------------------------------------------------------------- */
+   810→  if (nodes.length === 0) {
+   811→    return {
+   812→      brief: fallbackBrief(ds, report, nodes),
+   813→      nodes: [],
+   814→      notes: ["No element produced enough data points to chart — a richer dataset will compose fully."],
+   815→      empty: true,
+   816→      emptyReason:
+   817→        "No element produced enough data points to chart. A date column, a second measure or more varied values unlock the generator.",
+   818→    };
+   819→  }
+   820→
+   821→  /* -- decisions log --------------------------------------------------------------- */
+   822→  const dimParts: string[] = [];
+   823→  if (report.dimensions.length > 0) {
+   824→    dimParts.push(`${report.dimensions.length} dimension${report.dimensions.length === 1 ? "" : "s"}`);
+   825→  }
+   826→  if (report.geography.length > 0) {
+   827→    dimParts.push(`${report.geography.length} geographic${report.geography.length === 1 ? "" : "s"}`);
+   828→  }
+   829→  if (report.dateColumns.length > 0) {
+   830→    dimParts.push(`${report.dateColumns.length} date${report.dateColumns.length === 1 ? "" : "s"}`);
+   831→  }
+   832→  const opener =
+   833→    `${nodes.length} elements composed from ${ds.columns.length} columns — ` +
+   834→    `${measureNames.length} measure${measureNames.length === 1 ? "" : "s"}` +
+   835→    (dimParts.length > 0 ? `, ${dimParts.join(", ")}` : "") +
+   836→    ".";
+   837→  const finalNotes = [opener, ...notes].slice(0, MAX_NOTES);
+   838→
+   839→  return {
+   840→    brief: fallbackBrief(ds, report, nodes),
+   841→    nodes,
+   842→    notes: finalNotes,
+   843→    empty: false,
+   844→  };
+   845→}
+   846→
+   847→/* ------------------------------------------------------------------ *
+   848→ * Deterministic naming (the AI-free fallback)
+   849→ * ------------------------------------------------------------------ */
+   850→
+   851→/**
+   852→ * Compose the fallback dashboard name — used instantly, and whenever the
+   853→ * advisory interpreter is unreachable. Grounded in what was actually
+   854→ * composed: "Monthly Sales trend, Region mix, Category comparison —
+   855→ * composed from 16 columns."
+   856→ */
+   857→export function fallbackBrief(
+   858→  ds: DatasetRecord,
+   859→  report: IntelligenceReport,
+   860→  nodes: BlueprintNode[],
+   861→): DashboardBrief {
+   862→  const parts: string[] = [];
+   863→  const metricLabel = report.measures[0] ?? "volume";
+   864→  for (const node of nodes) {
+   865→    if (node.kind === "chart" && node.spec && typeof node.spec === "object" && "chart" in node.spec) {
+   866→      const chart = (node.spec as ChartNodeSpec).chart;
+   867→      if (chart.kind === "line") parts.push(`${metricLabel} trend`);
+   868→      else if (chart.kind === "donut") parts.push(`${chart.xLabel} mix`);
+   869→      else if (chart.kind === "bar") parts.push(`${chart.xLabel} comparison`);
+   870→      else if (chart.kind === "hbar") parts.push(`top ${chart.xLabel} ranking`);
+   871→      else if (chart.kind === "scatter") parts.push(`${chart.xLabel}–${chart.yLabel} relationship`);
+   872→    }
+   873→  }
+   874→  const subtitle =
+   875→    parts.length > 0
+   876→      ? `${parts.slice(0, 3).join(", ")} — composed from ${ds.columns.length} columns.`
+   877→      : `Headline figures drawn from ${ds.columns.length} columns.`;
+   878→  return {
+   879→    title: `${ds.name} · Overview`,
+   880→    subtitle,
+   881→    aiAssisted: false,
+   882→  };
+   883→}
+   884→

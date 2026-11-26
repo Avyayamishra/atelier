@@ -1,0 +1,923 @@
+     1→"use client";
+     2→
+     3→/**
+     4→ * ATELIER — FORMULA DIALOG
+     5→ *
+     6→ * Phase 6's flagship instrument: the studio where a calculated field is
+     7→ * authored. A real formula editor — overlay syntax highlighting over a
+     8→ * transparent textarea, caret autocomplete drawn from the function
+     9→ * catalogue and the dataset's columns, live findings from the validator,
+    10→ * and a test bench that folds the actual rows on this device. The house
+    11→ * voice stays quiet throughout: findings read like marginalia, errors
+    12→ * get a wavy underline, the gold never shouts.
+    13→ */
+    14→
+    15→import { useEffect, useMemo, useRef, useState } from "react";
+    16→import { toast } from "sonner";
+    17→
+    18→import { ChoiceSelect, DraftInput, Row, Section } from "@/components/editor/properties/controls";
+    19→import { Button } from "@/components/ui/button";
+    20→import {
+    21→  Dialog,
+    22→  DialogContent,
+    23→  DialogDescription,
+    24→  DialogFooter,
+    25→  DialogHeader,
+    26→  DialogTitle,
+    27→} from "@/components/ui/dialog";
+    28→import {
+    29→  functionCatalogue,
+    30→  lookupFunction,
+    31→  parseFormula,
+    32→  runAggregateFormula,
+    33→  runRowFormula,
+    34→  validateFormula,
+    35→} from "@/engines/data";
+    36→import type { FormulaError, Token, ValidationContext } from "@/engines/data";
+    37→import type {
+    38→  CalculatedField,
+    39→  CellValue,
+    40→  ColumnType,
+    41→  DataColumn,
+    42→  NumericPresentation,
+    43→} from "@/engines/data/types";
+    44→import { formatMetricValue, pluralize, typeLabel } from "@/lib/format";
+    45→import { cn } from "@/lib/utils";
+    46→import { useEditorStore } from "@/stores/use-editor-store";
+    47→
+    48→/* ------------------------------------------------------------------ *
+    49→ * Types & constants
+    50→ * ------------------------------------------------------------------ */
+    51→
+    52→/** One catalogue entry (the registry re-exports no type — derive it). */
+    53→type CatalogueFn = ReturnType<typeof functionCatalogue>[number];
+    54→
+    55→/** Where the formula evaluates. */
+    56→type EvalContext = CalculatedField["context"];
+    57→
+    58→/** The presentation picker's "auto" state — stored as an absent value. */
+    59→type PresentationDraft = "auto" | NumericPresentation;
+    60→
+    61→/** One candidate the autocomplete list offers under the caret. */
+    62→type FormulaSuggestion =
+    63→  | { kind: "function"; rank: number; fn: CatalogueFn }
+    64→  | {
+    65→      kind: "column";
+    66→      rank: number;
+    67→      name: string;
+    68→      detail: string;
+    69→      calculated: boolean;
+    70→    };
+    71→
+    72→/** One coloured stretch of the highlighted formula. */
+    73→interface HighlightSegment {
+    74→  text: string;
+    75→  color: string;
+    76→  italic?: boolean;
+    77→  strong?: boolean;
+    78→  tabular?: boolean;
+    79→  underline?: boolean;
+    80→}
+    81→
+    82→/* Stable empty snapshots — zustand selectors must return the same
+    83→ * reference across reads, or React loops on useSyncExternalStore. */
+    84→const NO_FIELDS: CalculatedField[] = [];
+    85→const NO_COLUMNS: DataColumn[] = [];
+    86→const NO_ROWS: CellValue[][] = [];
+    87→
+    88→const STARTERS: string[] = [
+    89→  "SUM(Profit) / SUM(Sales) * 100",
+    90→  "SUM(Sales) / COUNTD(Order_ID)",
+    91→  "AVG([Discount]) * 100",
+    92→  "IF(SUM(Profit) > 0, 'good', 'poor')",
+    93→];
+    94→
+    95→const KIND_OPTIONS: { value: EvalContext; label: string; short: string; hint: string }[] = [
+    96→  {
+    97→    value: "aggregate",
+    98→    label: "Measure (aggregate)",
+    99→    short: "Measure",
+   100→    hint: "Folds the whole table — one value",
+   101→  },
+   102→  {
+   103→    value: "row",
+   104→    label: "Column (per row)",
+   105→    short: "Column",
+   106→    hint: "Runs once per row — a virtual column",
+   107→  },
+   108→];
+   109→
+   110→const TYPE_OPTIONS: { value: ColumnType; label: string }[] = [
+   111→  { value: "number", label: "Number" },
+   112→  { value: "text", label: "Text" },
+   113→  { value: "boolean", label: "True / false" },
+   114→];
+   115→
+   116→const PRESENTATION_OPTIONS: { value: PresentationDraft; label: string }[] = [
+   117→  { value: "auto", label: "Auto" },
+   118→  { value: "integer", label: "Integer" },
+   119→  { value: "decimal", label: "Decimal" },
+   120→  { value: "currency", label: "Currency" },
+   121→  { value: "percent", label: "Percent" },
+   122→];
+   123→
+   124→/*
+   125→ * Token colours. The house rule is "no hard-coded colours" — and the
+   126→ * mandated hexes (champagne #A4863C, sage #7C9689, oxblood #8F3A2D,
+   127→ * taupe #5C5A4E, forest #1E3B2C) are exactly the theme's chart tokens
+   128→ * at their light values. Reading them through the variables keeps the
+   129→ * mandated colour on paper and a legible sibling by candlelight.
+   130→ */
+   131→const TOKEN_COLORS = {
+   132→  aggregate: "var(--chart-2)", // champagne — aggregate function names
+   133→  scalar: "var(--chart-3)", // sage — scalar functions, keywords
+   134→  column: "var(--chart-4)", // oxblood — column references
+   135→  number: "var(--chart-5)", // taupe — numerals
+   136→  string: "var(--primary)", // forest — quoted text
+   137→} as const;
+   138→
+   139→const MUTED = "var(--muted-foreground)";
+   140→
+   141→/* ------------------------------------------------------------------ *
+   142→ * Pure helpers
+   143→ * ------------------------------------------------------------------ */
+   144→
+   145→/** Build the highlighted segments of the source, tokens and gaps in order. */
+   146→function buildSegments(
+   147→  source: string,
+   148→  tokens: Token[],
+   149→  errorRanges: { start: number; end: number }[],
+   150→  columnNames: Set<string>,
+   151→): HighlightSegment[] {
+   152→  const segments: HighlightSegment[] = [];
+   153→  const overlaps = (token: Token): boolean =>
+   154→    errorRanges.some((range) => token.start < range.end && token.end > range.start);
+   155→
+   156→  let cursor = 0;
+   157→  const push = (text: string, base: Omit<HighlightSegment, "text">): void => {
+   158→    if (text === "") return;
+   159→    segments.push({ text, ...base });
+   160→  };
+   161→
+   162→  tokens.forEach((token, i) => {
+   163→    if (token.start > cursor) push(source.slice(cursor, token.start), { color: MUTED });
+   164→
+   165→    const next = tokens[i + 1];
+   166→    let base: Omit<HighlightSegment, "text">;
+   167→    switch (token.type) {
+   168→      case "ident": {
+   169→        if (next !== undefined && next.type === "lparen") {
+   170→          const fn = lookupFunction(token.text);
+   171→          base =
+   172→            fn !== null && fn.scope === "aggregate"
+   173→              ? { color: TOKEN_COLORS.aggregate, strong: true }
+   174→              : { color: TOKEN_COLORS.scalar, italic: true };
+   175→        } else if (columnNames.has(token.text.toLowerCase())) {
+   176→          base = { color: TOKEN_COLORS.column };
+   177→        } else {
+   178→          base = { color: MUTED };
+   179→        }
+   180→        break;
+   181→      }
+   182→      case "column":
+   183→        base = { color: TOKEN_COLORS.column };
+   184→        break;
+   185→      case "number":
+   186→        base = { color: TOKEN_COLORS.number, tabular: true };
+   187→        break;
+   188→      case "string":
+   189→        base = { color: TOKEN_COLORS.string };
+   190→        break;
+   191→      case "boolean":
+   192→      case "null":
+   193→        base = { color: TOKEN_COLORS.scalar };
+   194→        break;
+   195→      case "and":
+   196→      case "or":
+   197→      case "not":
+   198→        base = { color: TOKEN_COLORS.scalar, italic: true };
+   199→        break;
+   200→      default:
+   201→        base = { color: MUTED };
+   202→        break;
+   203→    }
+   204→    if (overlaps(token)) base = { ...base, underline: true };
+   205→    push(token.text, base);
+   206→    cursor = token.end;
+   207→  });
+   208→
+   209→  if (cursor < source.length) push(source.slice(cursor), { color: MUTED });
+   210→  return segments;
+   211→}
+   212→
+   213→/** The columns a formula names — `[Ref]` plus bare identifiers that match. */
+   214→function extractReferencedColumns(
+   215→  tokens: Token[],
+   216→  columns: DataColumn[],
+   217→): { name: string; index: number }[] {
+   218→  const byKey = new Map<string, number>();
+   219→  columns.forEach((col, i) => {
+   220→    const key = col.name.toLowerCase();
+   221→    if (!byKey.has(key)) byKey.set(key, i);
+   222→  });
+   223→  const seen = new Set<string>();
+   224→  const refs: { name: string; index: number }[] = [];
+   225→  tokens.forEach((token, i) => {
+   226→    let name: string | null = null;
+   227→    if (token.type === "column") {
+   228→      name = token.text.slice(1, token.text.endsWith("]") ? -1 : undefined);
+   229→    } else if (token.type === "ident" && tokens[i + 1]?.type !== "lparen") {
+   230→      name = token.text;
+   231→    }
+   232→    if (name === null) return;
+   233→    const index = byKey.get(name.toLowerCase());
+   234→    const display = index !== undefined ? columns[index].name : null;
+   235→    if (index === undefined || display === null) return;
+   236→    const key = display.toLowerCase();
+   237→    if (!seen.has(key)) {
+   238→      seen.add(key);
+   239→      refs.push({ name: display, index });
+   240→    }
+   241→  });
+   242→  return refs.slice(0, 4);
+   243→}
+   244→
+   245→/** One cell of the test bench — quiet, truncated, honest about nulls. */
+   246→function formatCell(value: CellValue): string {
+   247→  if (value === null) return "—";
+   248→  if (typeof value === "number") return formatMetricValue(value);
+   249→  if (typeof value === "boolean") return value ? "true" : "false";
+   250→  return value.length > 14 ? `${value.slice(0, 13)}…` : value;
+   251→}
+   252→
+   253→/* ------------------------------------------------------------------ *
+   254→ * The dialog
+   255→ * ------------------------------------------------------------------ */
+   256→
+   257→export function FormulaDialog({
+   258→  open,
+   259→  onOpenChange,
+   260→  datasetId,
+   261→  field,
+   262→}: {
+   263→  open: boolean;
+   264→  onOpenChange: (open: boolean) => void;
+   265→  datasetId: string | null;
+   266→  /** the field being edited, or null when authoring a new one */
+   267→  field?: CalculatedField | null;
+   268→}) {
+   269→  /* ---- drafting state ---- */
+   270→  const [name, setName] = useState("");
+   271→  const [context, setContext] = useState<EvalContext>("aggregate");
+   272→  const [rowType, setRowType] = useState<ColumnType>("number");
+   273→  const [presentation, setPresentation] = useState<PresentationDraft>("auto");
+   274→  const [source, setSource] = useState("");
+   275→  const [seed, setSeed] = useState("");
+   276→  const [acOpen, setAcOpen] = useState(false);
+   277→  const [activeIndex, setActiveIndex] = useState(0);
+   278→  const [saving, setSaving] = useState(false);
+   279→
+   280→  const textareaRef = useRef<HTMLTextAreaElement>(null);
+   281→  const preRef = useRef<HTMLPreElement>(null);
+   282→  const pendingCaret = useRef<number | null>(null);
+   283→  const acOpenRef = useRef(false);
+   284→
+   285→  /* The escape hatch reads this ref inside Radix's dialog handler —
+   286→   * syncing it from state must happen in an effect, never in render. */
+   287→  useEffect(() => {
+   288→    acOpenRef.current = acOpen;
+   289→  }, [acOpen]);
+   290→
+   291→  /* ---- the dataset, as the analysis sees it ---- */
+   292→  const resolved = useEditorStore((s) => (datasetId ? s.resolvedDataset(datasetId) : null));
+   293→  const calculatedFields = useEditorStore((s) =>
+   294→    datasetId ? s.calculatedFieldsOf(datasetId) : NO_FIELDS,
+   295→  );
+   296→  const saveCalculatedField = useEditorStore((s) => s.saveCalculatedField);
+   297→
+   298→  /* Re-seed the draft whenever the dialog opens for a field — the
+   299→   * render-phase adjustment pattern (the same one DraftInput uses), so
+   300→   * no effect ever calls setState while the dialog settles. */
+   301→  const [openedFor, setOpenedFor] = useState<string>("closed");
+   302→  const openKey = open ? `open:${field?.id ?? "new"}` : "closed";
+   303→  if (openKey !== openedFor) {
+   304→    setOpenedFor(openKey);
+   305→    if (open) {
+   306→      setName(field?.name ?? "");
+   307→      setContext(field?.context ?? "aggregate");
+   308→      setRowType(field?.type ?? "number");
+   309→      setPresentation(field?.presentation ?? "auto");
+   310→      setSource(field?.formula ?? "");
+   311→      setSeed("");
+   312→      setAcOpen(false);
+   313→      setActiveIndex(0);
+   314→    }
+   315→  }
+   316→
+   317→  /* ---- derived: columns, catalogue, parse, validation ---- */
+   318→  const columns = useMemo<DataColumn[]>(() => resolved?.columns ?? NO_COLUMNS, [resolved]);
+   319→  const rows = useMemo<CellValue[][]>(() => resolved?.rows ?? NO_ROWS, [resolved]);
+   320→  const columnKeys = useMemo(() => new Set(columns.map((c) => c.name.toLowerCase())), [columns]);
+   321→  const catalogue = useMemo(() => functionCatalogue(), []);
+   322→
+   323→  const selfName = name.trim();
+   324→
+   325→  const ctx = useMemo<ValidationContext>(
+   326→    () => ({
+   327→      // the resolvable columns: base + transformed + row-level calculated,
+   328→      // plus the other aggregate measures (for reuse).
+   329→      columns: [
+   330→        ...columns.map((c) => ({ name: c.name, type: c.type })),
+   331→        ...calculatedFields
+   332→          .filter(
+   333→            (f) =>
+   334→              f.context === "aggregate" &&
+   335→              f.name.toLowerCase() !== (field?.name ?? "").toLowerCase(),
+   336→          )
+   337→          .map((f) => ({ name: f.name, type: f.type })),
+   338→      ],
+   339→      context,
+   340→      calculatedFieldNames: calculatedFields.map((f) => f.name),
+   341→      selfName: selfName === "" ? null : selfName,
+   342→    }),
+   343→    [columns, calculatedFields, context, selfName, field],
+   344→  );
+   345→
+   346→  const parsed = useMemo(() => parseFormula(source), [source]);
+   347→  const validation = useMemo(() => validateFormula(source, ctx), [source, ctx]);
+   348→  const errorRanges = useMemo(
+   349→    () =>
+   350→      validation.errors
+   351→        .filter((e): e is FormulaError & { start: number; end: number } =>
+   352→          e.start !== null && e.end !== null,
+   353→        )
+   354→        .map((e) => ({ start: e.start, end: e.end })),
+   355→    [validation],
+   356→  );
+   357→  const segments = useMemo(
+   358→    () => buildSegments(source, parsed.tokens, errorRanges, columnKeys),
+   359→    [source, parsed, errorRanges, columnKeys],
+   360→  );
+   361→
+   362→  const nameCollision = useMemo(() => {
+   363→    const key = selfName.toLowerCase();
+   364→    if (key === "") return false;
+   365→    if (columns.some((c) => c.name.toLowerCase() === key)) return true;
+   366→    return calculatedFields.some((f) => f.id !== field?.id && f.name.toLowerCase() === key);
+   367→  }, [selfName, columns, calculatedFields, field]);
+   368→
+   369→  /* ---- autocomplete candidates ---- */
+   370→  const columnPool = useMemo(() => {
+   371→    const pool: { name: string; detail: string; calculated: boolean }[] = columns.map((c) => ({
+   372→      name: c.name,
+   373→      detail: `${typeLabel(c.type)} column`,
+   374→      calculated: false,
+   375→    }));
+   376→    for (const f of calculatedFields) {
+   377→      if (f.context !== "aggregate") continue; // row fields are real columns already
+   378→      if (field !== null && field !== undefined && f.id === field.id) continue;
+   379→      if (columns.some((c) => c.name.toLowerCase() === f.name.toLowerCase())) continue;
+   380→      pool.push({ name: f.name, detail: "calculated measure — reuse", calculated: true });
+   381→    }
+   382→    return pool;
+   383→  }, [columns, calculatedFields, field]);
+   384→
+   385→  const suggestions = useMemo<FormulaSuggestion[]>(() => {
+   386→    if (!acOpen || seed.length === 0) return [];
+   387→    const s = seed.toLowerCase();
+   388→    const fns: FormulaSuggestion[] = [];
+   389→    for (const fn of catalogue) {
+   390→      const n = fn.name.toLowerCase();
+   391→      if (n.startsWith(s)) fns.push({ kind: "function", rank: 0, fn });
+   392→      else if (n.includes(s)) fns.push({ kind: "function", rank: 1, fn });
+   393→    }
+   394→    const cols: FormulaSuggestion[] = [];
+   395→    for (const c of columnPool) {
+   396→      const n = c.name.toLowerCase();
+   397→      if (n.startsWith(s)) cols.push({ kind: "column", rank: 0, ...c });
+   398→      else if (n.includes(s)) cols.push({ kind: "column", rank: 1, ...c });
+   399→    }
+   400→    const label = (item: FormulaSuggestion): string =>
+   401→      item.kind === "function" ? item.fn.name : item.name;
+   402→    return [...fns.slice(0, 7), ...cols.slice(0, 6)].sort(
+   403→      (a, b) =>
+   404→        a.rank - b.rank ||
+   405→        (a.kind === "function" ? 0 : 1) - (b.kind === "function" ? 0 : 1) ||
+   406→        label(a).localeCompare(label(b)),
+   407→    );
+   408→  }, [acOpen, seed, catalogue, columnPool]);
+   409→
+   410→  const active = suggestions.length === 0 ? 0 : Math.min(activeIndex, suggestions.length - 1);
+   411→
+   412→  /* ---- caret bookkeeping ---- */
+   413→  const refreshAutocomplete = (text: string, caret: number): void => {
+   414→    const match = /[A-Za-z_][A-Za-z0-9_]*$/.exec(text.slice(0, caret));
+   415→    const nextSeed = match?.[0] ?? "";
+   416→    if (nextSeed.length >= 1) {
+   417→      setSeed(nextSeed);
+   418→      setAcOpen(true);
+   419→      setActiveIndex(0);
+   420→    } else {
+   421→      setSeed("");
+   422→      setAcOpen(false);
+   423→    }
+   424→  };
+   425→
+   426→  /* The controlled textarea only accepts its selection after the paint. */
+   427→  useEffect(() => {
+   428→    const ta = textareaRef.current;
+   429→    if (ta !== null && pendingCaret.current !== null) {
+   430→      ta.setSelectionRange(pendingCaret.current, pendingCaret.current);
+   431→      pendingCaret.current = null;
+   432→    }
+   433→  }, [source]);
+   434→
+   435→  const insertStarter = (starter: string): void => {
+   436→    setSource(starter);
+   437→    pendingCaret.current = starter.length;
+   438→    setSeed("");
+   439→    setAcOpen(false);
+   440→    textareaRef.current?.focus();
+   441→  };
+   442→
+   443→  const applySuggestion = (suggestion: FormulaSuggestion): void => {
+   444→    const ta = textareaRef.current;
+   445→    if (ta === null) return;
+   446→    const caret = ta.selectionStart ?? source.length;
+   447→    const insertStart = Math.max(0, caret - seed.length);
+   448→    const insert =
+   449→      suggestion.kind === "function" ? `${suggestion.fn.name}(` : `[${suggestion.name}]`;
+   450→    setSource(`${source.slice(0, insertStart)}${insert}${source.slice(caret)}`);
+   451→    pendingCaret.current = insertStart + insert.length;
+   452→    setSeed("");
+   453→    setAcOpen(false);
+   454→    setActiveIndex(0);
+   455→    ta.focus();
+   456→  };
+   457→
+   458→  /* ---- editor events ---- */
+   459→  const handleSourceChange = (e: React.ChangeEvent<HTMLTextAreaElement>): void => {
+   460→    setSource(e.target.value);
+   461→    refreshAutocomplete(e.target.value, e.target.selectionStart ?? e.target.value.length);
+   462→  };
+   463→
+   464→  const handleCaretMove = (): void => {
+   465→    const ta = textareaRef.current;
+   466→    if (ta === null) return;
+   467→    refreshAutocomplete(ta.value, ta.selectionStart ?? ta.value.length);
+   468→  };
+   469→
+   470→  const handleScroll = (e: React.UIEvent<HTMLTextAreaElement>): void => {
+   471→    const ta = e.currentTarget;
+   472→    if (preRef.current !== null) {
+   473→      preRef.current.scrollTop = ta.scrollTop;
+   474→      preRef.current.scrollLeft = ta.scrollLeft;
+   475→    }
+   476→  };
+   477→
+   478→  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
+   479→    if (!acOpen || suggestions.length === 0) return;
+   480→    if (e.key === "ArrowDown") {
+   481→      e.preventDefault();
+   482→      setActiveIndex((i) => (i + 1) % suggestions.length);
+   483→      return;
+   484→    }
+   485→    if (e.key === "ArrowUp") {
+   486→      e.preventDefault();
+   487→      setActiveIndex((i) => (i - 1 + suggestions.length) % suggestions.length);
+   488→      return;
+   489→    }
+   490→    if (e.key === "Enter" || e.key === "Tab") {
+   491→      e.preventDefault();
+   492→      applySuggestion(suggestions[active] ?? suggestions[0]);
+   493→      return;
+   494→    }
+   495→    if (e.key === "Escape") {
+   496→      // Escape dismisses the suggestions first, not the dialog.
+   497→      e.preventDefault();
+   498→      e.stopPropagation();
+   499→      setAcOpen(false);
+   500→    }
+   501→  };
+   502→
+   503→  /* ---- the test bench ---- */
+   504→  const testable = source.trim() !== "" && validation.errors.length === 0;
+   505→
+   506→  const aggregateValue = useMemo(() => {
+   507→    if (!testable || context !== "aggregate" || rows.length === 0) return null;
+   508→    return runAggregateFormula(source, columns, rows);
+   509→  }, [testable, context, rows, columns, source]);
+   510→
+   511→  const rowTest = useMemo(() => {
+   512→    if (!testable || context !== "row" || rows.length === 0) return null;
+   513→    const window = rows.slice(0, 8);
+   514→    const result = runRowFormula(source, columns, window);
+   515→    return {
+   516→      values: result.values,
+   517→      errorCount: result.errorCount,
+   518→      rows: window,
+   519→      columns: extractReferencedColumns(parsed.tokens, columns),
+   520→    };
+   521→  }, [testable, context, rows, columns, source, parsed]);
+   522→
+   523→  /* ---- save ---- */
+   524→  const wantsPresentation = context === "aggregate" || rowType === "number";
+   525→  const canSave =
+   526→    datasetId !== null &&
+   527→    selfName !== "" &&
+   528→    source.trim() !== "" &&
+   529→    validation.errors.length === 0 &&
+   530→    !nameCollision;
+   531→
+   532→  const saveHint =
+   533→    datasetId === null
+   534→      ? "No dataset is selected."
+   535→      : selfName === ""
+   536→        ? "Name the field to save."
+   537→        : nameCollision
+   538→          ? "That name is already a column or a field of this dataset."
+   539→          : source.trim() === ""
+   540→            ? "Write a formula to save."
+   541→            : validation.errors.length > 0
+   542→              ? "Resolve the findings to save."
+   543→              : null;
+   544→
+   545→  const handleSave = async (): Promise<void> => {
+   546→    if (datasetId === null || !canSave || saving) return;
+   547→    setSaving(true);
+   548→    const saved: CalculatedField = {
+   549→      id: field?.id ?? `field-${Date.now().toString(36)}`,
+   550→      name: selfName,
+   551→      formula: source.trim(),
+   552→      context,
+   553→      type: context === "aggregate" ? "number" : rowType,
+   554→      presentation:
+   555→        wantsPresentation && presentation !== "auto" ? (presentation as NumericPresentation) : undefined,
+   556→      createdAt: field?.createdAt ?? Date.now(),
+   557→    };
+   558→    const ok = await saveCalculatedField(datasetId, saved);
+   559→    setSaving(false);
+   560→    if (!ok) return; // the store explains the failure
+   561→    toast.success("Field saved", {
+   562→      description: `“${selfName}” now reads as a ${
+   563→        context === "aggregate" ? "reusable measure" : "column"
+   564→      } on ${resolved?.name ?? "this dataset"}.`,
+   565→    });
+   566→    onOpenChange(false);
+   567→  };
+   568→
+   569→  /* ---- render ---- */
+   570→  const listOpen = acOpen && suggestions.length > 0;
+   571→
+   572→  return (
+   573→    <Dialog open={open} onOpenChange={onOpenChange}>
+   574→      <DialogContent
+   575→        className="flex max-h-[92vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+   576→        onEscapeKeyDown={(e) => {
+   577→          if (acOpenRef.current) e.preventDefault();
+   578→        }}
+   579→      >
+   580→        <div className="min-h-0 flex-1 overflow-y-auto">
+   581→          <DialogHeader className="px-6 pb-4 pt-6 text-left">
+   582→            <p className="eyebrow">Calculated field</p>
+   583→            <DialogTitle className="font-display text-lg font-semibold leading-tight">
+   584→              {field ? field.name : "A new measure"}
+   585→            </DialogTitle>
+   586→            <DialogDescription className="text-[11.5px] leading-relaxed">
+   587→              Compose a formula — measures fold the whole table, columns run once per row.
+   588→            </DialogDescription>
+   589→          </DialogHeader>
+   590→
+   591→          <div className="space-y-4 px-6 pb-6">
+   592→            {/* ---- name & kind ---- */}
+   593→            <div className="space-y-3">
+   594→              <Row label="Name">
+   595→                <DraftInput
+   596→                  value={name}
+   597→                  onChange={setName}
+   598→                  maxLength={60}
+   599→                  placeholder="Margin"
+   600→                  ariaLabel="Field name"
+   601→                  className="max-w-[220px]"
+   602→                />
+   603→              </Row>
+   604→              <Row label="Kind">
+   605→                <div
+   606→                  role="radiogroup"
+   607→                  aria-label="Evaluation context"
+   608→                  onKeyDown={(e) => {
+   609→                    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+   610→                      e.preventDefault();
+   611→                      setContext((c) => (c === "aggregate" ? "row" : "aggregate"));
+   612→                    }
+   613→                  }}
+   614→                  className="flex overflow-hidden rounded-md border border-border bg-card"
+   615→                >
+   616→                  {KIND_OPTIONS.map((kind) => (
+   617→                    <button
+   618→                      key={kind.value}
+   619→                      type="button"
+   620→                      role="radio"
+   621→                      aria-checked={context === kind.value}
+   622→                      title={kind.hint}
+   623→                      onClick={() => setContext(kind.value)}
+   624→                      className={cn(
+   625→                        "h-7 whitespace-nowrap px-2.5 text-[11px] transition-colors duration-200 ease-luxe",
+   626→                        context === kind.value
+   627→                          ? "bg-gold-soft font-medium text-gold-strong"
+   628→                          : "text-muted-foreground hover:text-foreground",
+   629→                      )}
+   630→                    >
+   631→                      <span className="sm:hidden">{kind.short}</span>
+   632→                      <span className="hidden sm:inline">{kind.label}</span>
+   633→                    </button>
+   634→                  ))}
+   635→                </div>
+   636→              </Row>
+   637→              {context === "row" ? (
+   638→                <Row label="Result type">
+   639→                  <ChoiceSelect
+   640→                    value={rowType}
+   641→                    options={TYPE_OPTIONS}
+   642→                    onChange={(v) => setRowType(v as ColumnType)}
+   643→                    ariaLabel="Result type"
+   644→                  />
+   645→                </Row>
+   646→              ) : null}
+   647→              {wantsPresentation ? (
+   648→                <Row label="Presentation">
+   649→                  <ChoiceSelect
+   650→                    value={presentation}
+   651→                    options={PRESENTATION_OPTIONS}
+   652→                    onChange={(v) => setPresentation(v as PresentationDraft)}
+   653→                    ariaLabel="Number presentation"
+   654→                  />
+   655→                </Row>
+   656→              ) : null}
+   657→            </div>
+   658→
+   659→            {/* ---- the code editor ---- */}
+   660→            <div className="space-y-1.5">
+   661→              <div className="flex flex-wrap items-center gap-1.5">
+   662→                <span className="font-mono text-[10px] italic text-gold-strong">ƒ(x)</span>
+   663→                <span className="text-[10.5px] text-muted-foreground">Try:</span>
+   664→                {STARTERS.map((starter) => (
+   665→                  <button
+   666→                    key={starter}
+   667→                    type="button"
+   668→                    title={`Start from ${starter}`}
+   669→                    onClick={() => insertStarter(starter)}
+   670→                    className="rounded-full border border-border/70 bg-card px-2 py-0.5 font-mono text-[9.5px] leading-4 text-muted-foreground transition-colors duration-200 ease-luxe hover:border-gold/50 hover:bg-gold-soft/40 hover:text-gold-strong"
+   671→                  >
+   672→                    {starter}
+   673→                  </button>
+   674→                ))}
+   675→              </div>
+   676→
+   677→              <div className="relative h-36 rounded-md border border-input bg-card transition-colors duration-200 ease-luxe focus-within:border-gold/60 focus-within:ring-1 focus-within:ring-gold/30">
+   678→                <pre
+   679→                  ref={preRef}
+   680→                  aria-hidden
+   681→                  className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre-wrap break-words rounded-md px-3 py-2.5 font-mono text-[12.5px] leading-6"
+   682→                >
+   683→                  {segments.map((seg, i) => (
+   684→                    <span
+   685→                      key={i}
+   686→                      style={{ color: seg.color }}
+   687→                      className={cn(
+   688→                        seg.italic && "italic",
+   689→                        seg.strong && "font-semibold",
+   690→                        seg.tabular && "tabular-nums",
+   691→                        seg.underline &&
+   692→                          "text-destructive underline decoration-wavy decoration-destructive/70 underline-offset-4",
+   693→                      )}
+   694→                    >
+   695→                      {seg.text}
+   696→                    </span>
+   697→                  ))}
+   698→                  {"\n"}
+   699→                </pre>
+   700→                <textarea
+   701→                  ref={textareaRef}
+   702→                  value={source}
+   703→                  onChange={handleSourceChange}
+   704→                  onKeyDown={handleEditorKeyDown}
+   705→                  onClick={handleCaretMove}
+   706→                  onBlur={() => setAcOpen(false)}
+   707→                  onScroll={handleScroll}
+   708→                  placeholder="SUM(Profit) / SUM(Sales) * 100"
+   709→                  role="combobox"
+   710→                  aria-label="Formula source"
+   711→                  aria-autocomplete="list"
+   712→                  aria-expanded={listOpen}
+   713→                  aria-controls={listOpen ? "formula-suggestions" : undefined}
+   714→                  aria-activedescendant={listOpen ? `formula-suggestion-${active}` : undefined}
+   715→                  spellCheck={false}
+   716→                  autoCapitalize="off"
+   717→                  autoCorrect="off"
+   718→                  autoComplete="off"
+   719→                  className="absolute inset-0 h-full w-full resize-none whitespace-pre-wrap break-words rounded-md border-0 bg-transparent px-3 py-2.5 font-mono text-[12.5px] leading-6 text-transparent caret-foreground outline-none placeholder:text-muted-foreground/60"
+   720→                />
+   721→
+   722→                {/* ---- autocomplete, anchored under the editor ---- */}
+   723→                {listOpen ? (
+   724→                  <div
+   725→                    id="formula-suggestions"
+   726→                    role="listbox"
+   727→                    aria-label="Formula suggestions"
+   728→                    className="absolute inset-x-0 top-full z-20 mt-1.5 overflow-hidden rounded-md border border-border bg-popover shadow-lg"
+   729→                  >
+   730→                    <ul className="max-h-72 overflow-y-auto py-1">
+   731→                      {suggestions.map((suggestion, i) => {
+   732→                        const isFunction = suggestion.kind === "function";
+   733→                        const label = isFunction ? suggestion.fn.name : suggestion.name;
+   734→                        const color = isFunction
+   735→                          ? suggestion.fn.scope === "aggregate"
+   736→                            ? TOKEN_COLORS.aggregate
+   737→                            : TOKEN_COLORS.scalar
+   738→                          : TOKEN_COLORS.column;
+   739→                        return (
+   740→                          <li key={`${suggestion.kind}-${label}`}>
+   741→                            <button
+   742→                              type="button"
+   743→                              id={`formula-suggestion-${i}`}
+   744→                              role="option"
+   745→                              aria-selected={i === active}
+   746→                              onMouseDown={(e) => e.preventDefault()}
+   747→                              onClick={() => applySuggestion(suggestion)}
+   748→                              className={cn(
+   749→                                "flex w-full items-baseline gap-2 rounded-sm px-2.5 py-1.5 text-left transition-colors duration-200 ease-luxe",
+   750→                                i === active ? "bg-gold-soft" : "hover:bg-accent/60",
+   751→                              )}
+   752→                            >
+   753→                              <span
+   754→                                style={{ color }}
+   755→                                className={cn(
+   756→                                  "font-mono text-[11.5px]",
+   757→                                  isFunction && suggestion.fn.scope !== "aggregate" && "italic",
+   758→                                  isFunction && suggestion.fn.scope === "aggregate" && "font-semibold",
+   759→                                )}
+   760→                              >
+   761→                                {label}
+   762→                              </span>
+   763→                              {isFunction ? (
+   764→                                <span className="rounded bg-gold-soft px-1 text-[9px] font-medium uppercase tracking-wider text-gold-strong">
+   765→                                  {suggestion.fn.category}
+   766→                                </span>
+   767→                              ) : null}
+   768→                              <span className="min-w-0 flex-1 truncate text-[10px] leading-4 text-muted-foreground">
+   769→                                {isFunction
+   770→                                  ? `${suggestion.fn.signature} — ${suggestion.fn.description}`
+   771→                                  : suggestion.detail}
+   772→                              </span>
+   773→                            </button>
+   774→                          </li>
+   775→                        );
+   776→                      })}
+   777→                    </ul>
+   778→                  </div>
+   779→                ) : null}
+   780→              </div>
+   781→            </div>
+   782→
+   783→            {/* ---- findings ---- */}
+   784→            <div>
+   785→              {validation.errors.length === 0 && validation.warnings.length === 0 ? (
+   786→                source.trim() === "" ? (
+   787→                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+   788→                    A quiet page — findings appear as you write.
+   789→                  </p>
+   790→                ) : (
+   791→                  <p className="flex flex-wrap items-center gap-1.5 text-[11px] leading-relaxed text-muted-foreground">
+   792→                    <span>Valid — reads as</span>
+   793→                    <span className="inline-flex items-center rounded-full border border-gold/40 bg-gold-soft px-1.5 py-px text-[9.5px] font-medium uppercase tracking-[0.1em] text-gold-strong">
+   794→                      → {validation.type}
+   795→                    </span>
+   796→                  </p>
+   797→                )
+   798→              ) : (
+   799→                <ul className="space-y-1">
+   800→                  {validation.errors.map((e, i) => (
+   801→                    <li
+   802→                      key={`error-${i}`}
+   803→                      className="flex gap-1.5 text-[11px] leading-relaxed text-foreground/85"
+   804→                    >
+   805→                      <span
+   806→                        className="mt-[7px] size-1 shrink-0 rounded-full bg-destructive"
+   807→                        aria-hidden
+   808→                      />
+   809→                      <span>{e.message}</span>
+   810→                    </li>
+   811→                  ))}
+   812→                  {validation.warnings.map((w, i) => (
+   813→                    <li
+   814→                      key={`warning-${i}`}
+   815→                      className="flex gap-1.5 text-[11px] leading-relaxed text-muted-foreground"
+   816→                    >
+   817→                      <span className="mt-[7px] size-1 shrink-0 rounded-full bg-gold" aria-hidden />
+   818→                      <span>{w.message}</span>
+   819→                    </li>
+   820→                  ))}
+   821→                </ul>
+   822→              )}
+   823→            </div>
+   824→
+   825→            {/* ---- the test bench ---- */}
+   826→            <div className="rounded-md border border-border/70 bg-card/40">
+   827→              <Section label="Test on the data" defaultOpen={false} hint="Evaluated live, on this device, over the effective dataset.">
+   828→                {!testable ? (
+   829→                  <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   830→                    Resolve the findings above — the value appears once the formula reads.
+   831→                  </p>
+   832→                ) : context === "aggregate" ? (
+   833→                  <div>
+   834→                    <p className="font-display text-[26px] font-semibold leading-none tabular-nums text-foreground/95">
+   835→                      {aggregateValue === null ? "—" : formatMetricValue(aggregateValue)}
+   836→                    </p>
+   837→                    <p className="mt-1.5 text-[10.5px] leading-relaxed text-muted-foreground">
+   838→                      {rows.length === 0
+   839→                        ? "This dataset carries no rows yet."
+   840→                        : `over ${pluralize(rows.length, "row")} — folds all ${rows.length.toLocaleString()} rows on this device.`}
+   841→                    </p>
+   842→                  </div>
+   843→                ) : rowTest !== null ? (
+   844→                  <div className="space-y-1.5">
+   845→                    <div className="overflow-x-auto rounded-md border border-border/70">
+   846→                      <table className="w-full border-collapse text-left">
+   847→                        <thead>
+   848→                          <tr className="border-b border-border bg-muted/40">
+   849→                            {rowTest.columns.map((c) => (
+   850→                              <th
+   851→                                key={c.name}
+   852→                                scope="col"
+   853→                                className="px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.1em] text-muted-foreground"
+   854→                              >
+   855→                                {c.name}
+   856→                              </th>
+   857→                            ))}
+   858→                            <th
+   859→                              scope="col"
+   860→                              className="bg-gold-soft/60 px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.1em] text-gold-strong"
+   861→                            >
+   862→                              ƒ {selfName === "" ? "result" : selfName}
+   863→                            </th>
+   864→                          </tr>
+   865→                        </thead>
+   866→                        <tbody>
+   867→                          {rowTest.rows.map((row, r) => (
+   868→                            <tr key={r} className="border-b border-border/50 last:border-b-0">
+   869→                              {rowTest.columns.map((c) => (
+   870→                                <td
+   871→                                  key={c.name}
+   872→                                  className="max-w-[10rem] truncate px-2 py-1 text-[10.5px] tabular-nums text-foreground/80"
+   873→                                >
+   874→                                  {formatCell(row[c.index] ?? null)}
+   875→                                </td>
+   876→                              ))}
+   877→                              <td className="bg-gold-soft/40 px-2 py-1 text-[10.5px] font-medium tabular-nums text-foreground">
+   878→                                {formatCell(rowTest.values[r] ?? null)}
+   879→                              </td>
+   880→                            </tr>
+   881→                          ))}
+   882→                        </tbody>
+   883→                      </table>
+   884→                    </div>
+   885→                    <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   886→                      {rowTest.errorCount > 0
+   887→                        ? `${rowTest.errorCount} of ${rowTest.rows.length} rows read null`
+   888→                        : "every row reads cleanly"}
+   889→                    </p>
+   890→                  </div>
+   891→                ) : (
+   892→                  <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   893→                    This dataset carries no rows yet.
+   894→                  </p>
+   895→                )}
+   896→              </Section>
+   897→            </div>
+   898→          </div>
+   899→        </div>
+   900→
+   901→        <DialogFooter className="border-t border-border px-6 py-4">
+   902→          {!canSave && saveHint !== null ? (
+   903→            <p className="mr-auto pr-4 text-[10.5px] leading-relaxed text-muted-foreground">
+   904→              {saveHint}
+   905→            </p>
+   906→          ) : null}
+   907→          <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+   908→            Cancel
+   909→          </Button>
+   910→          <Button
+   911→            type="button"
+   912→            size="sm"
+   913→            disabled={!canSave || saving}
+   914→            onClick={() => void handleSave()}
+   915→          >
+   916→            {saving ? "Saving…" : "Save field"}
+   917→          </Button>
+   918→        </DialogFooter>
+   919→      </DialogContent>
+   920→    </Dialog>
+   921→  );
+   922→}
+   923→

@@ -1,0 +1,797 @@
+     1→"use client";
+     2→
+     3→/**
+     4→ * ATELIER — THE MODEL PANEL
+     5→ *
+     6→ * Phase 8's map room: the project's datasets as a hand-arrangeable
+     7→ * diagram — table chips on a quiet canvas, gold bezier threads for
+     8→ * relationship edges, blends traced with dashed borders. "Detect keys"
+     9→ * studies the archive and offers its candidates for review; "Workspace"
+    10→ * composes the whole fact-and-dimensions blend in one ceremony. Nodes
+    11→ * drag with the pointer and persist where they were left.
+    12→ */
+    13→
+    14→import { useEffect, useMemo, useRef, useState } from "react";
+    15→import {
+    16→  Combine,
+    17→  FileSpreadsheet,
+    18→  KeyRound,
+    19→  Layers,
+    20→  Link2,
+    21→  Loader2,
+    22→  Pencil,
+    23→  X,
+    24→} from "lucide-react";
+    25→
+    26→import { JoinDialog } from "@/components/model/join-dialog";
+    27→import { RelationshipDialog } from "@/components/model/relationship-dialog";
+    28→import { UnionDialog } from "@/components/model/union-dialog";
+    29→import { Button } from "@/components/ui/button";
+    30→import { Checkbox } from "@/components/ui/checkbox";
+    31→import type {
+    32→  Relationship,
+    33→  RelationshipCardinality,
+    34→  RelationshipCandidate,
+    35→} from "@/engines/data/types";
+    36→import { pluralize } from "@/lib/format";
+    37→import { newId } from "@/lib/projects/store";
+    38→import { cn } from "@/lib/utils";
+    39→import { useEditorStore } from "@/stores/use-editor-store";
+    40→
+    41→/* ------------------------------------------------------------------ *
+    42→ * Geometry & helpers
+    43→ * ------------------------------------------------------------------ */
+    44→
+    45→/** The node chip's fixed footprint — edges aim at its centre. */
+    46→const NODE_W = 140;
+    47→const NODE_H = 48;
+    48→
+    49→/** The cardinality glyph drawn at an edge's midpoint (left side first). */
+    50→const CARDINALITY_GLYPH: Record<RelationshipCardinality, string> = {
+    51→  "one-to-one": "1—1",
+    52→  "one-to-many": "1—*",
+    53→  "many-to-one": "*—1",
+    54→  "many-to-many": "*—*",
+    55→};
+    56→
+    57→/** Identity of a key pair between two tables, orientation-independent. */
+    58→function pairKeyOf(
+    59→  leftDatasetId: string,
+    60→  leftField: string,
+    61→  rightDatasetId: string,
+    62→  rightField: string,
+    63→): string {
+    64→  return [leftDatasetId, leftField, rightDatasetId, rightField].sort().join("→");
+    65→}
+    66→
+    67→const relationshipKeyOf = (rel: Relationship): string =>
+    68→  pairKeyOf(rel.leftDatasetId, rel.leftField, rel.rightDatasetId, rel.rightField);
+    69→
+    70→/** The default resting place of a node never positioned by hand. */
+    71→function autoPosition(index: number): { x: number; y: number } {
+    72→  const col = index % 2;
+    73→  const row = Math.floor(index / 2);
+    74→  return { x: col * 150 + 12, y: row * 84 + 12 };
+    75→}
+    76→
+    77→const clamp = (value: number, min: number, max: number): number =>
+    78→  Math.min(Math.max(value, min), max);
+    79→
+    80→/** A cubic thread between two node centres — the midpoint sits exactly
+    81→ *  at the average of the endpoints. */
+    82→function edgeGeometry(
+    83→  a: { x: number; y: number },
+    84→  b: { x: number; y: number },
+    85→): { path: string; mid: { x: number; y: number } } {
+    86→  const dir = b.x >= a.x ? 1 : -1;
+    87→  const spread = Math.max(36, Math.min(Math.abs(b.x - a.x) * 0.5, 90));
+    88→  const path = `M ${a.x} ${a.y} C ${a.x + spread * dir} ${a.y}, ${b.x - spread * dir} ${b.y}, ${b.x} ${b.y}`;
+    89→  return { path, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+    90→}
+    91→
+    92→/* ------------------------------------------------------------------ *
+    93→ * The panel
+    94→ * ------------------------------------------------------------------ */
+    95→
+    96→interface CandidateReview {
+    97→  candidates: RelationshipCandidate[];
+    98→  checked: Record<string, boolean>;
+    99→  /** the quiet line shown when the study had nothing new to offer */
+   100→  notice: string | null;
+   101→}
+   102→
+   103→type NodeLayout = Record<string, { x: number; y: number }>;
+   104→
+   105→export function ModelPanel() {
+   106→  const datasets = useEditorStore((s) => s.datasets);
+   107→  const activeDatasetId = useEditorStore((s) => s.activeDatasetId);
+   108→  const relationships = useEditorStore((s) => s.relationships);
+   109→  const modelLayout = useEditorStore((s) => s.modelLayout);
+   110→  const modelDetecting = useEditorStore((s) => s.modelDetecting);
+   111→  const setActiveDataset = useEditorStore((s) => s.setActiveDataset);
+   112→  const detectRelationships = useEditorStore((s) => s.detectRelationships);
+   113→  const applyRelationships = useEditorStore((s) => s.applyRelationships);
+   114→  const saveModelLayout = useEditorStore((s) => s.saveModelLayout);
+   115→  const createUnifiedWorkspace = useEditorStore((s) => s.createUnifiedWorkspace);
+   116→  const removeDataset = useEditorStore((s) => s.removeDataset);
+   117→
+   118→  /* Dialogs and ceremony state. */
+   119→  const [relDialog, setRelDialog] = useState<{ open: boolean; relationship: Relationship | null }>({
+   120→    open: false,
+   121→    relationship: null,
+   122→  });
+   123→  const [joinDialog, setJoinDialog] = useState<{
+   124→    open: boolean;
+   125→    baseDatasetId: string | null;
+   126→    leftField: string | null;
+   127→    rightDatasetId: string | null;
+   128→    rightField: string | null;
+   129→  }>({ open: false, baseDatasetId: null, leftField: null, rightDatasetId: null, rightField: null });
+   130→  const [unionOpen, setUnionOpen] = useState(false);
+   131→  const [unifying, setUnifying] = useState(false);
+   132→  const [applying, setApplying] = useState(false);
+   133→  const [removingId, setRemovingId] = useState<string | null>(null);
+   134→
+   135→  /* The candidate review — what the last detection offered. */
+   136→  const [review, setReview] = useState<CandidateReview | null>(null);
+   137→
+   138→  /* Base tables flow first; blends settle after them. */
+   139→  const orderedDatasets = useMemo(
+   140→    () => [
+   141→      ...datasets.filter((d) => d.kind !== "derived"),
+   142→      ...datasets.filter((d) => d.kind === "derived"),
+   143→    ],
+   144→    [datasets],
+   145→  );
+   146→  const derivedDatasets = useMemo(
+   147→    () => datasets.filter((d) => d.kind === "derived"),
+   148→    [datasets],
+   149→  );
+   150→  const nameById = useMemo(() => new Map(datasets.map((d) => [d.id, d.name])), [datasets]);
+   151→
+   152→  /* ---- node positions: saved placement → local drag state → auto grid.
+   153→   * Re-merged whenever the archive or the saved layout changes —
+   154→   * render-phase adjustment (React docs), the same guarded pattern the
+   155→   * app's DraftInput uses. */
+   156→  const [layout, setLayout] = useState<NodeLayout>({});
+   157→  const [layoutSeed, setLayoutSeed] = useState<string | null>(null);
+   158→  const layoutKey = useMemo(
+   159→    () => `${orderedDatasets.map((d) => d.id).join(",")}|${JSON.stringify(modelLayout)}`,
+   160→    [orderedDatasets, modelLayout],
+   161→  );
+   162→  if (layoutKey !== layoutSeed) {
+   163→    setLayoutSeed(layoutKey);
+   164→    setLayout((prev) => {
+   165→      const next: NodeLayout = {};
+   166→      orderedDatasets.forEach((ds, index) => {
+   167→        next[ds.id] = prev[ds.id] ?? modelLayout[ds.id] ?? autoPosition(index);
+   168→      });
+   169→      return next;
+   170→    });
+   171→  }
+   172→  /* The drag handlers read the latest layout through a ref (event-handler
+   173→   * context); the effect below re-syncs it after non-drag changes. */
+   174→  const layoutRef = useRef<NodeLayout>({});
+   175→  useEffect(() => {
+   176→    layoutRef.current = layout;
+   177→  }, [layout]);
+   178→
+   179→  /* ---- dragging: pointer-only, window listeners, clamped to the canvas. */
+   180→  const canvasRef = useRef<HTMLDivElement | null>(null);
+   181→  const dragRef = useRef<{
+   182→    id: string;
+   183→    startX: number;
+   184→    startY: number;
+   185→    origX: number;
+   186→    origY: number;
+   187→  } | null>(null);
+   188→
+   189→  const beginNodeDrag = (
+   190→    e: React.PointerEvent<HTMLButtonElement>,
+   191→    id: string,
+   192→  ): void => {
+   193→    if (e.button !== 0) return;
+   194→    const canvas = canvasRef.current;
+   195→    const pos = layoutRef.current[id];
+   196→    if (!canvas || !pos) return;
+   197→    const bounds = canvas.getBoundingClientRect();
+   198→    dragRef.current = {
+   199→      id,
+   200→      startX: e.clientX,
+   201→      startY: e.clientY,
+   202→      origX: pos.x,
+   203→      origY: pos.y,
+   204→    };
+   205→    const onMove = (ev: PointerEvent): void => {
+   206→      const drag = dragRef.current;
+   207→      if (!drag) return;
+   208→      const x = clamp(drag.origX + (ev.clientX - drag.startX), 0, Math.max(0, bounds.width - NODE_W));
+   209→      const y = clamp(drag.origY + (ev.clientY - drag.startY), 0, Math.max(0, bounds.height - NODE_H));
+   210→      const next: NodeLayout = { ...layoutRef.current, [drag.id]: { x, y } };
+   211→      layoutRef.current = next;
+   212→      setLayout(next);
+   213→    };
+   214→    const onUp = (): void => {
+   215→      window.removeEventListener("pointermove", onMove);
+   216→      window.removeEventListener("pointerup", onUp);
+   217→      dragRef.current = null;
+   218→      // persist every node's resting place — saved and dragged alike
+   219→      saveModelLayout({ ...layoutRef.current });
+   220→    };
+   221→    window.addEventListener("pointermove", onMove);
+   222→    window.addEventListener("pointerup", onUp);
+   223→  };
+   224→
+   225→  /* ---- the edges, drawn between node centres. */
+   226→  const drawableEdges = useMemo(() => {
+   227→    return relationships
+   228→      .filter((rel) => rel.leftDatasetId !== rel.rightDatasetId)
+   229→      .map((rel) => {
+   230→        const p1 = layout[rel.leftDatasetId];
+   231→        const p2 = layout[rel.rightDatasetId];
+   232→        if (!p1 || !p2) return null;
+   233→        const a = { x: p1.x + NODE_W / 2, y: p1.y + NODE_H / 2 };
+   234→        const b = { x: p2.x + NODE_W / 2, y: p2.y + NODE_H / 2 };
+   235→        return {
+   236→          rel,
+   237→          ends: [a, b] as const,
+   238→          ...edgeGeometry(a, b),
+   239→          leftName: nameById.get(rel.leftDatasetId) ?? "a removed table",
+   240→          rightName: nameById.get(rel.rightDatasetId) ?? "a removed table",
+   241→        };
+   242→      })
+   243→      .filter((edge): edge is NonNullable<typeof edge> => edge !== null);
+   244→  }, [relationships, layout, nameById]);
+   245→
+   246→  /* ---- actions ---- */
+   247→
+   248→  const runDetect = (): void => {
+   249→    void detectRelationships().then((found) => {
+   250→      if (found.length === 0) {
+   251→        setReview({
+   252→          candidates: [],
+   253→          checked: {},
+   254→          notice: "No keys between these tables were detected — connect a pair by hand.",
+   255→        });
+   256→        return;
+   257→      }
+   258→      const existing = new Set(relationships.map(relationshipKeyOf));
+   259→      const fresh = found.filter(
+   260→        (c) => !existing.has(pairKeyOf(c.leftDatasetId, c.leftField, c.rightDatasetId, c.rightField)),
+   261→      );
+   262→      if (fresh.length === 0) {
+   263→        setReview({
+   264→          candidates: [],
+   265→          checked: {},
+   266→          notice: "Every key the study found is already on the model.",
+   267→        });
+   268→        return;
+   269→      }
+   270→      const checked: Record<string, boolean> = {};
+   271→      for (const candidate of fresh) {
+   272→        checked[pairKeyOf(candidate.leftDatasetId, candidate.leftField, candidate.rightDatasetId, candidate.rightField)] = true;
+   273→      }
+   274→      setReview({ candidates: fresh, checked, notice: null });
+   275→    });
+   276→  };
+   277→
+   278→  const checkedCount =
+   279→    review?.candidates.filter((c) =>
+   280→      review.checked[pairKeyOf(c.leftDatasetId, c.leftField, c.rightDatasetId, c.rightField)] === true
+   281→    ) ?? [];
+   282→
+   283→  const applyReview = (): void => {
+   284→    if (review === null || applying) return;
+   285→    const existing = new Set(relationships.map(relationshipKeyOf));
+   286→    const additions: Relationship[] = [];
+   287→    for (const candidate of review.candidates) {
+   288→      if (
+   289→        review.checked[pairKeyOf(candidate.leftDatasetId, candidate.leftField, candidate.rightDatasetId, candidate.rightField)] !== true
+   290→      ) {
+   291→        continue;
+   292→      }
+   293→      const key = pairKeyOf(
+   294→        candidate.leftDatasetId,
+   295→        candidate.leftField,
+   296→        candidate.rightDatasetId,
+   297→        candidate.rightField,
+   298→      );
+   299→      if (existing.has(key)) continue;
+   300→      existing.add(key);
+   301→      additions.push({
+   302→        id: newId(),
+   303→        leftDatasetId: candidate.leftDatasetId,
+   304→        leftField: candidate.leftField,
+   305→        rightDatasetId: candidate.rightDatasetId,
+   306→        rightField: candidate.rightField,
+   307→        cardinality: candidate.cardinality,
+   308→        detected: true,
+   309→        matchRate: candidate.matchRate,
+   310→        createdAt: Date.now(),
+   311→      });
+   312→    }
+   313→    if (additions.length === 0) {
+   314→      setReview(null);
+   315→      return;
+   316→    }
+   317→    setApplying(true);
+   318→    void applyRelationships([...relationships, ...additions]).then((ok) => {
+   319→      setApplying(false);
+   320→      if (ok) setReview(null);
+   321→    });
+   322→  };
+   323→
+   324→  const runUnified = (): void => {
+   325→    setUnifying(true);
+   326→    void createUnifiedWorkspace().finally(() => setUnifying(false)); // toasts included
+   327→  };
+   328→
+   329→  const openJoinFromEdge = (rel: Relationship): void => {
+   330→    setJoinDialog({
+   331→      open: true,
+   332→      baseDatasetId: rel.leftDatasetId,
+   333→      leftField: rel.leftField,
+   334→      rightDatasetId: rel.rightDatasetId,
+   335→      rightField: rel.rightField,
+   336→    });
+   337→  };
+   338→
+   339→  const hasTwoTables = datasets.length >= 2;
+   340→
+   341→  /* ---- render ---- */
+   342→
+   343→  return (
+   344→    <div className="flex h-full flex-col">
+   345→      <div className="border-b border-border px-4 py-3.5">
+   346→        <p className="eyebrow">Model</p>
+   347→        <h3 className="mt-1 font-display text-lg font-semibold leading-none">The model room</h3>
+   348→      </div>
+   349→
+   350→      <div className="min-h-0 flex-1 overflow-y-auto">
+   351→        {/* The instruments */}
+   352→        <div className="flex flex-wrap items-center gap-1.5 px-2 py-2.5">
+   353→          <Button
+   354→            type="button"
+   355→            variant="outline"
+   356→            size="sm"
+   357→            disabled={modelDetecting || !hasTwoTables}
+   358→            onClick={runDetect}
+   359→            className="h-7 gap-1 rounded-md px-2.5 text-[11px] text-muted-foreground transition-colors duration-200 ease-luxe hover:border-gold/40 hover:text-foreground"
+   360→            aria-label="Study the archive for primary and foreign keys"
+   361→          >
+   362→            {modelDetecting ? (
+   363→              <Loader2 className="size-3 animate-spin" aria-hidden />
+   364→            ) : (
+   365→              <KeyRound className="size-3" aria-hidden />
+   366→            )}
+   367→            {modelDetecting ? "Detecting…" : "Detect keys"}
+   368→          </Button>
+   369→          <Button
+   370→            type="button"
+   371→            variant="outline"
+   372→            size="sm"
+   373→            disabled={!hasTwoTables}
+   374→            onClick={() => setRelDialog({ open: true, relationship: null })}
+   375→            className="h-7 gap-1 rounded-md px-2.5 text-[11px] text-muted-foreground transition-colors duration-200 ease-luxe hover:border-gold/40 hover:text-foreground"
+   376→            aria-label="Connect two tables with a relationship"
+   377→          >
+   378→            <Link2 className="size-3" aria-hidden />
+   379→            Connect…
+   380→          </Button>
+   381→          <Button
+   382→            type="button"
+   383→            variant="outline"
+   384→            size="sm"
+   385→            disabled={!hasTwoTables}
+   386→            onClick={() => setUnionOpen(true)}
+   387→            className="h-7 gap-1 rounded-md px-2.5 text-[11px] text-muted-foreground transition-colors duration-200 ease-luxe hover:border-gold/40 hover:text-foreground"
+   388→            aria-label="Union tables into one blended dataset"
+   389→          >
+   390→            <Layers className="size-3" aria-hidden />
+   391→            Union…
+   392→          </Button>
+   393→          <Button
+   394→            type="button"
+   395→            size="sm"
+   396→            disabled={!hasTwoTables || unifying}
+   397→            onClick={runUnified}
+   398→            className="h-7 gap-1 rounded-md px-2.5 text-[11px]"
+   399→            aria-label="Blend the fact table with its dimensions into one workspace"
+   400→            title="Detect keys, then blend the fact table with its dimensions"
+   401→          >
+   402→            {unifying ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Combine className="size-3" aria-hidden />}
+   403→            Workspace
+   404→          </Button>
+   405→        </div>
+   406→
+   407→        {/* The diagram */}
+   408→        {datasets.length < 2 ? (
+   409→          <div className="px-4 py-10 text-center">
+   410→            <p className="text-xs leading-relaxed text-muted-foreground">
+   411→              Add another table to begin relating them.
+   412→            </p>
+   413→          </div>
+   414→        ) : (
+   415→          <div className="px-2">
+   416→            <div
+   417→              ref={canvasRef}
+   418→              className="relative h-[320px] overflow-hidden rounded-md border border-border bg-card/40 lg:h-[380px]"
+   419→              aria-label="The relationship diagram — drag nodes to arrange them"
+   420→            >
+   421→              {/* the threads, beneath the chips */}
+   422→              <svg className="absolute inset-0 z-0 h-full w-full" aria-hidden="true">
+   423→                {drawableEdges.map((edge) => (
+   424→                  <g key={edge.rel.id}>
+   425→                    <path
+   426→                      d={edge.path}
+   427→                      fill="none"
+   428→                      strokeWidth={1.5}
+   429→                      className="text-gold/60"
+   430→                      stroke="currentColor"
+   431→                    />
+   432→                    <circle
+   433→                      cx={edge.ends[0].x}
+   434→                      cy={edge.ends[0].y}
+   435→                      r={3}
+   436→                      className="fill-gold/70"
+   437→                    />
+   438→                    <circle
+   439→                      cx={edge.ends[1].x}
+   440→                      cy={edge.ends[1].y}
+   441→                      r={3}
+   442→                      className="fill-gold/70"
+   443→                    />
+   444→                    {/* a wide, invisible thread for the pointer */}
+   445→                    <path
+   446→                      d={edge.path}
+   447→                      fill="none"
+   448→                      stroke="transparent"
+   449→                      strokeWidth={12}
+   450→                      className="cursor-pointer"
+   451→                      style={{ pointerEvents: "stroke" }}
+   452→                      onClick={() => setRelDialog({ open: true, relationship: edge.rel })}
+   453→                    />
+   454→                  </g>
+   455→                ))}
+   456→              </svg>
+   457→
+   458→              {/* the cardinality marks, clickable */}
+   459→              {drawableEdges.map((edge) => (
+   460→                <button
+   461→                  key={edge.rel.id}
+   462→                  type="button"
+   463→                  onClick={() => setRelDialog({ open: true, relationship: edge.rel })}
+   464→                  title={`${edge.leftName}.${edge.rel.leftField} → ${edge.rightName}.${edge.rel.rightField}`}
+   465→                  aria-label={`Edit relationship from ${edge.leftName} ${edge.rel.leftField} to ${edge.rightName} ${edge.rel.rightField}`}
+   466→                  className="absolute z-10 -translate-x-1/2 -translate-y-1/2 rounded-full border border-gold/50 bg-card px-1.5 py-px text-[9px] font-medium leading-4 tabular text-gold-strong shadow-sm transition-colors duration-200 ease-luxe hover:border-gold hover:bg-gold-soft/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold/40"
+   467→                  style={{ left: edge.mid.x, top: edge.mid.y }}
+   468→                >
+   469→                  {CARDINALITY_GLYPH[edge.rel.cardinality]}
+   470→                </button>
+   471→              ))}
+   472→
+   473→              {/* the table chips */}
+   474→              {orderedDatasets.map((ds) => {
+   475→                const pos = layout[ds.id];
+   476→                if (!pos) return null;
+   477→                const isActive = ds.id === activeDatasetId;
+   478→                const isDerived = ds.kind === "derived";
+   479→                return (
+   480→                  <button
+   481→                    key={ds.id}
+   482→                    type="button"
+   483→                    aria-pressed={isActive}
+   484→                    aria-label={`${ds.name} — ${pluralize(ds.rowCount, "row")} — select as the active dataset`}
+   485→                    title="Drag to arrange — click to study"
+   486→                    style={{ left: pos.x, top: pos.y, width: NODE_W, height: NODE_H }}
+   487→                    onPointerDown={(e) => beginNodeDrag(e, ds.id)}
+   488→                    onClick={() => setActiveDataset(ds.id)}
+   489→                    className={cn(
+   490→                      "absolute z-20 flex cursor-grab select-none touch-none flex-col justify-center rounded-md border bg-card px-2.5 py-2 text-left shadow-sm transition-[border-color,box-shadow] duration-200 ease-luxe focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold/40 active:cursor-grabbing",
+   491→                      isDerived
+   492→                        ? "border-dashed border-gold/50"
+   493→                        : "border-border hover:border-gold/40",
+   494→                      isActive && "border-gold/70 ring-1 ring-gold/30",
+   495→                    )}
+   496→                  >
+   497→                    {isActive ? (
+   498→                      <span
+   499→                        aria-hidden
+   500→                        className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-gold"
+   501→                      />
+   502→                    ) : null}
+   503→                    <span className="flex min-w-0 items-center gap-1.5">
+   504→                      {isDerived ? (
+   505→                        <Combine
+   506→                          className={cn(
+   507→                            "size-3.5 shrink-0",
+   508→                            isActive ? "text-gold-strong" : "text-gold-strong/80",
+   509→                          )}
+   510→                          aria-hidden
+   511→                        />
+   512→                      ) : (
+   513→                        <FileSpreadsheet
+   514→                          className={cn(
+   515→                            "size-3.5 shrink-0",
+   516→                            isActive ? "text-gold-strong" : "text-muted-foreground",
+   517→                          )}
+   518→                          aria-hidden
+   519→                        />
+   520→                      )}
+   521→                      <span className="min-w-0 truncate text-[11.5px] font-medium text-foreground/90">
+   522→                        {ds.name}
+   523→                      </span>
+   524→                    </span>
+   525→                    <span className="mt-0.5 block truncate text-[9.5px] tabular text-muted-foreground">
+   526→                      {pluralize(ds.rowCount, "row")} · {ds.columns.length} cols
+   527→                    </span>
+   528→                  </button>
+   529→                );
+   530→              })}
+   531→            </div>
+   532→
+   533→            {relationships.length === 0 && review === null ? (
+   534→              <p className="px-2.5 pt-2 text-[10.5px] leading-relaxed text-muted-foreground">
+   535→                No relationships yet — detect the keys between the tables, or connect a pair by hand.
+   536→              </p>
+   537→            ) : null}
+   538→          </div>
+   539→        )}
+   540→
+   541→        {/* The candidates review */}
+   542→        {review !== null ? (
+   543→          <div className="border-t border-border px-4 pb-3 pt-3.5">
+   544→            <p className="eyebrow">
+   545→              Candidates{review.candidates.length > 0 ? ` · ${review.candidates.length}` : ""}
+   546→            </p>
+   547→            {review.notice !== null ? (
+   548→              <p className="pt-2 text-[11px] leading-relaxed text-muted-foreground">
+   549→                {review.notice}
+   550→              </p>
+   551→            ) : (
+   552→              <>
+   553→                <ul className="space-y-1.5 pt-2">
+   554→                  {review.candidates.map((candidate, i) => {
+   555→                    const key = pairKeyOf(
+   556→                      candidate.leftDatasetId,
+   557→                      candidate.leftField,
+   558→                      candidate.rightDatasetId,
+   559→                      candidate.rightField,
+   560→                    );
+   561→                    const leftName =
+   562→                      nameById.get(candidate.leftDatasetId) ?? "a removed table";
+   563→                    const rightName =
+   564→                      nameById.get(candidate.rightDatasetId) ?? "a removed table";
+   565→                    return (
+   566→                      <li
+   567→                        key={key}
+   568→                        className="flex items-start gap-2 rounded-md border border-border/70 bg-card/50 px-2.5 py-2 transition-colors duration-200 ease-luxe hover:border-gold/40"
+   569→                      >
+   570→                        <Checkbox
+   571→                          id={`candidate-${i}`}
+   572→                          checked={review.checked[key] === true}
+   573→                          onCheckedChange={(v) =>
+   574→                            setReview((r) =>
+   575→                              r ? { ...r, checked: { ...r.checked, [key]: v === true } } : r,
+   576→                            )
+   577→                          }
+   578→                          className="mt-0.5"
+   579→                          aria-label={`Include ${leftName}.${candidate.leftField} to ${rightName}.${candidate.rightField}`}
+   580→                        />
+   581→                        <label htmlFor={`candidate-${i}`} className="min-w-0 flex-1 cursor-pointer">
+   582→                          <span className="block truncate text-[11px] leading-relaxed">
+   583→                            <span className="text-muted-foreground">{leftName}.</span>
+   584→                            <span className="font-medium text-foreground/90">
+   585→                              {candidate.leftField}
+   586→                            </span>
+   587→                            <span className="mx-1 text-gold-strong" aria-hidden>
+   588→                              →
+   589→                            </span>
+   590→                            <span className="text-muted-foreground">{rightName}.</span>
+   591→                            <span className="font-medium text-foreground/90">
+   592→                              {candidate.rightField}
+   593→                            </span>
+   594→                          </span>
+   595→                          <span className="mt-0.5 block truncate text-[9.5px] tabular text-muted-foreground">
+   596→                            {candidate.cardinality} · {Math.round(candidate.matchRate * 100)}% match
+   597→                            · {candidate.leftDistinct} of {candidate.rightDistinct} values
+   598→                          </span>
+   599→                        </label>
+   600→                      </li>
+   601→                    );
+   602→                  })}
+   603→                </ul>
+   604→                <div className="flex items-center justify-between gap-2 pt-2.5">
+   605→                  <Button
+   606→                    type="button"
+   607→                    variant="ghost"
+   608→                    size="sm"
+   609→                    disabled={applying}
+   610→                    onClick={() => setReview(null)}
+   611→                    className="h-7 px-2.5 text-[11px] text-muted-foreground transition-colors duration-200 ease-luxe hover:text-foreground"
+   612→                  >
+   613→                    Dismiss
+   614→                  </Button>
+   615→                  <Button
+   616→                    type="button"
+   617→                    size="sm"
+   618→                    disabled={checkedCount.length === 0 || applying}
+   619→                    onClick={applyReview}
+   620→                    className="h-7 gap-1.5 px-2.5 text-[11px]"
+   621→                  >
+   622→                    {applying ? (
+   623→                      <Loader2 className="size-3 animate-spin" aria-hidden />
+   624→                    ) : null}
+   625→                    Apply {checkedCount.length}{" "}
+   626→                    {checkedCount.length === 1 ? "relationship" : "relationships"}
+   627→                  </Button>
+   628→                </div>
+   629→              </>
+   630→            )}
+   631→          </div>
+   632→        ) : null}
+   633→
+   634→        {/* The relationships ledger */}
+   635→        {relationships.length > 0 ? (
+   636→          <div className="border-t border-border px-4 pb-2 pt-3.5">
+   637→            <p className="eyebrow">Relationships · {relationships.length}</p>
+   638→          </div>
+   639→        ) : null}
+   640→        {relationships.length > 0 ? (
+   641→          <ul className="space-y-1.5 px-4 pb-4 pt-1.5">
+   642→            {relationships.map((rel) => {
+   643→              const leftName = nameById.get(rel.leftDatasetId) ?? "a removed table";
+   644→              const rightName = nameById.get(rel.rightDatasetId) ?? "a removed table";
+   645→              return (
+   646→                <li
+   647→                  key={rel.id}
+   648→                  className="group/rel flex items-center gap-1 rounded-md border border-border/70 bg-card/50 px-2 py-1.5 transition-colors duration-200 ease-luxe hover:border-gold/40"
+   649→                >
+   650→                  <button
+   651→                    type="button"
+   652→                    onClick={() => setRelDialog({ open: true, relationship: rel })}
+   653→                    className="min-w-0 flex-1 rounded-sm px-1 py-px text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold/40"
+   654→                    aria-label={`Edit relationship ${leftName} ${rel.leftField} to ${rightName} ${rel.rightField}`}
+   655→                  >
+   656→                    <span className="block truncate text-[11px]">
+   657→                      <span className="text-muted-foreground">{leftName}.</span>
+   658→                      <span className="font-medium text-foreground/90">{rel.leftField}</span>
+   659→                      <span className="mx-1 text-gold-strong" aria-hidden>
+   660→                        →
+   661→                      </span>
+   662→                      <span className="text-muted-foreground">{rightName}.</span>
+   663→                      <span className="font-medium text-foreground/90">{rel.rightField}</span>
+   664→                    </span>
+   665→                    <span className="mt-0.5 flex items-center gap-1.5 text-[9.5px] tabular text-muted-foreground">
+   666→                      <span className="rounded-full border border-border/70 bg-muted px-1.5 py-px text-[9px] leading-4">
+   667→                        {rel.cardinality}
+   668→                      </span>
+   669→                      {rel.matchRate !== undefined
+   670→                        ? `${Math.round(rel.matchRate * 100)}% match`
+   671→                        : rel.detected
+   672→                          ? "detected"
+   673→                          : "by hand"}
+   674→                    </span>
+   675→                  </button>
+   676→                  <span className="flex shrink-0 items-center gap-0.5 pr-0.5">
+   677→                    <Button
+   678→                      type="button"
+   679→                      variant="ghost"
+   680→                      size="icon"
+   681→                      onClick={() => openJoinFromEdge(rel)}
+   682→                      aria-label={`Blend ${leftName} with ${rightName}`}
+   683→                      title="Blend these tables"
+   684→                      className="size-6 rounded-md text-muted-foreground transition-colors duration-200 ease-luxe hover:text-foreground"
+   685→                    >
+   686→                      <Combine className="size-3.5" aria-hidden />
+   687→                    </Button>
+   688→                    <Button
+   689→                      type="button"
+   690→                      variant="ghost"
+   691→                      size="icon"
+   692→                      onClick={() => setRelDialog({ open: true, relationship: rel })}
+   693→                      aria-label={`Edit relationship ${leftName} ${rel.leftField} to ${rightName} ${rel.rightField}`}
+   694→                      title="Edit relationship"
+   695→                      className="size-6 rounded-md text-muted-foreground transition-colors duration-200 ease-luxe hover:text-foreground"
+   696→                    >
+   697→                      <Pencil className="size-3.5" aria-hidden />
+   698→                    </Button>
+   699→                  </span>
+   700→                </li>
+   701→              );
+   702→            })}
+   703→          </ul>
+   704→        ) : null}
+   705→
+   706→        {/* The blends */}
+   707→        {derivedDatasets.length > 0 ? (
+   708→          <div className="border-t border-border px-4 pb-2 pt-3.5">
+   709→            <p className="eyebrow">Blends · {derivedDatasets.length}</p>
+   710→          </div>
+   711→        ) : null}
+   712→        {derivedDatasets.length > 0 ? (
+   713→          <ul className="space-y-1.5 px-4 pb-4 pt-1.5">
+   714→            {derivedDatasets.map((ds) => (
+   715→              <li
+   716→                key={ds.id}
+   717→                className="group/blend relative rounded-md border border-dashed border-gold/40 bg-gold-soft/20 px-2.5 py-2"
+   718→              >
+   719→                <button
+   720→                  type="button"
+   721→                  onClick={() => setActiveDataset(ds.id)}
+   722→                  aria-pressed={ds.id === activeDatasetId}
+   723→                  className="flex w-full items-start gap-2 rounded-sm text-left"
+   724→                  aria-label={`${ds.name} — ${pluralize(ds.rowCount, "row")} — select as the active dataset`}
+   725→                >
+   726→                  <Combine className="mt-px size-3.5 shrink-0 text-gold-strong" aria-hidden />
+   727→                  <span className="min-w-0 flex-1">
+   728→                    <span className="block truncate text-[12px] font-medium text-foreground/90">
+   729→                      {ds.name}
+   730→                    </span>
+   731→                    <span className="mt-0.5 block truncate text-[10px] tabular text-muted-foreground">
+   732→                      {pluralize(ds.rowCount, "row")} · {ds.columns.length} columns
+   733→                    </span>
+   734→                    {ds.sourceName ? (
+   735→                      <span
+   736→                        className="mt-0.5 block truncate text-[9.5px] leading-relaxed text-muted-foreground/70"
+   737→                        title={ds.sourceName}
+   738→                      >
+   739→                        {ds.sourceName}
+   740→                      </span>
+   741→                    ) : null}
+   742→                  </span>
+   743→                </button>
+   744→                <button
+   745→                  type="button"
+   746→                  aria-label={`Remove the blend ${ds.name}`}
+   747→                  title="Remove blend"
+   748→                  disabled={removingId !== null}
+   749→                  onClick={(e) => {
+   750→                    e.stopPropagation();
+   751→                    setRemovingId(ds.id);
+   752→                    void removeDataset(ds.id).finally(() => setRemovingId(null));
+   753→                  }}
+   754→                  className={cn(
+   755→                    "absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center justify-center rounded-full p-1 text-muted-foreground/70 transition-all duration-150 group-hover/blend:flex hover:bg-foreground/10 hover:text-foreground",
+   756→                    removingId === ds.id ? "flex opacity-60" : "",
+   757→                  )}
+   758→                >
+   759→                  {removingId === ds.id ? (
+   760→                    <Loader2 className="size-3 animate-spin" aria-hidden />
+   761→                  ) : (
+   762→                    <X className="size-3" aria-hidden />
+   763→                  )}
+   764→                </button>
+   765→              </li>
+   766→            ))}
+   767→          </ul>
+   768→        ) : null}
+   769→      </div>
+   770→
+   771→      {/* The quiet footnote */}
+   772→      <p className="border-t border-border px-4 py-2.5 text-[10px] leading-relaxed text-muted-foreground/70">
+   773→        Blends recompute when their tables change.
+   774→      </p>
+   775→
+   776→      <RelationshipDialog
+   777→        open={relDialog.open}
+   778→        onOpenChange={(o) => {
+   779→          if (!o) setRelDialog((d) => ({ ...d, open: false }));
+   780→        }}
+   781→        relationship={relDialog.relationship}
+   782→      />
+   783→      <JoinDialog
+   784→        open={joinDialog.open}
+   785→        onOpenChange={(o) => {
+   786→          if (!o) setJoinDialog((d) => ({ ...d, open: false }));
+   787→        }}
+   788→        baseDatasetId={joinDialog.baseDatasetId}
+   789→        leftField={joinDialog.leftField}
+   790→        rightDatasetId={joinDialog.rightDatasetId}
+   791→        rightField={joinDialog.rightField}
+   792→      />
+   793→      <UnionDialog open={unionOpen} onOpenChange={setUnionOpen} />
+   794→    </div>
+   795→  );
+   796→}
+   797→

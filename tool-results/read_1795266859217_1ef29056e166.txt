@@ -1,0 +1,877 @@
+     1→/**
+     2→ * ATELIER — TYPE INFERENCE, CELL NORMALISATION & PROFILING
+     3→ * Layer 1 (data engine), pure TypeScript, browser-side only.
+     4→ *
+     5→ * Raw parsed cells (strings from CSV, numbers / strings / Dates / booleans
+     6→ * from XLSX) are classified per column, converted to the canonical
+     7→ * CellValue representation and statistically profiled in a single pass.
+     8→ *
+     9→ * PHASE 2 extends the numeric family with currency, percent and
+    10→ * parenthesised-negative forms (plus EU decimal-comma values when the
+    11→ * caller enables them for semicolon-delimited files), detects
+    12→ * presentations and source date formats (inferColumnFull), decides each
+    13→ * column's semantic role, and adds quartiles, outliers, histograms,
+    14→ * duplicates and date spans to the profile. Everything is deterministic.
+    15→ */
+    16→
+    17→import type {
+    18→  CellValue,
+    19→  ColumnProfile,
+    20→  ColumnType,
+    21→  DataColumn,
+    22→  DatasetProfile,
+    23→  NumericPresentation,
+    24→  SemanticRole,
+    25→} from "./types";
+    26→
+    27→/* ------------------------------------------------------------------ *
+    28→ * Regular expressions / limits
+    29→ * ------------------------------------------------------------------ */
+    30→
+    31→/**
+    32→ * Strict numeric literal: optional sign, integer part with optional
+    33→ * thousand separators ("1,234,567"), optional fractional part, optional
+    34→ * exponent. Anything else ("$1,234", "42%", "12 kg") is text.
+    35→ */
+    36→const NUMBER_RE =
+    37→  /^[+-]?((\d{1,3}(,\d{3})+|\d+)(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/;
+    38→
+    39→/** ISO-like: 2024-06-14 / 2024/6/4, optionally followed by a time part. */
+    40→const ISO_DATE_RE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ].*)?$/;
+    41→/** US format: MM/DD/YYYY (slash-separated only). */
+    42→const US_DATE_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+    43→/** European format: DD-MM-YYYY (dash-separated only, day must be > 12). */
+    44→const EU_DATE_RE = /^(\d{1,2})-(\d{1,2})-(\d{4})$/;
+    45→
+    46→/** Numeric body shared by the currency / percent families below. */
+    47→const NUMERIC_BODY = "((?:\\d{1,3}(?:,\\d{3})*|\\d+)(?:\\.\\d+)?)";
+    48→/** Leading currency symbol: "$1,234.56", "€ 1.234,56" (EU handled apart). */
+    49→const CURRENCY_LEAD_RE = new RegExp(`^[$€£¥₹]\\s?[-+]?${NUMERIC_BODY}$`);
+    50→/** Trailing currency symbol: "1,234.56$", "1234 €". */
+    51→const CURRENCY_TRAIL_RE = new RegExp(`^[-+]?${NUMERIC_BODY}\\s?[$€£¥₹]$`);
+    52→/** Leading 3-letter currency code: "USD 1,234.56". */
+    53→const CURRENCY_CODE_LEAD_RE = new RegExp(
+    54→  `^(USD|EUR|GBP|JPY|CNY|INR|AUD|CAD|CHF)\\s?[-+]?${NUMERIC_BODY}$`,
+    55→  "i",
+    56→);
+    57→/** Trailing 3-letter currency code: "1,234.56 USD". */
+    58→const CURRENCY_CODE_TRAIL_RE = new RegExp(
+    59→  `^[-+]?${NUMERIC_BODY}\\s?(USD|EUR|GBP|JPY|CNY|INR|AUD|CAD|CHF)$`,
+    60→  "i",
+    61→);
+    62→/** Percent: numeric body plus an optional space and "%". */
+    63→const PERCENT_RE = new RegExp(`^[-+]?${NUMERIC_BODY}\\s?%$`);
+    64→/** EU decimal comma: "1.234,56" (dot thousands, comma decimals). */
+    65→const EU_DECIMAL_RE = /^[+-]?\d{1,3}(\.\d{3})*,\d+$/;
+    66→/** Parenthesised negative: "(1,234)". */
+    67→const PARENTHESIZED_RE = /^\((.+)\)$/;
+    68→
+    69→/** Canonical UUID shape (8-4-4-4-12 hex digits). */
+    70→const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    71→/** Identifier-ish column names (IDs, keys, codes, references, orders…). */
+    72→const IDENTIFIER_NAME_RE =
+    73→  /((^|[\s_\-])(id|ids|no|num|number|key|code|ref|sku|uuid|guid|invoice|order|ticket|account|customer|client|product|user))(([\s_\-]?(id|no|number))?)/i;
+    74→
+    75→/** Maximum non-null values sampled while inferring a column type. */
+    76→const INFERENCE_SAMPLE = 2000;
+    77→/** A column is classified only when at least 95% of the sampled values agree. */
+    78→const CONFIDENCE = 0.95;
+    79→/** Distinct counting stops (and reports "capped") beyond this cardinality. */
+    80→const DISTINCT_CAP = 10000;
+    81→/** Median / stdDev are only computed up to this many rows. */
+    82→const HEAVY_STATS_ROW_LIMIT = 500000;
+    83→/** Number of representative sample values kept per column. */
+    84→const SAMPLE_SIZE = 6;
+    85→/** Number of top values kept for text columns. */
+    86→const TOP_VALUES = 8;
+    87→/** Values probed per column for UUID shape (semantic roles). */
+    88→const UUID_PROBE_SIZE = 20;
+    89→/** Distinct text values probed for geography detection. */
+    90→const GEOGRAPHY_PROBE_SIZE = 20;
+    91→/** A presentation needs ≥ 80% family agreement among sampled values. */
+    92→const PRESENTATION_THRESHOLD = 0.8;
+    93→/** Geography needs ≥ 70% of the top distinct values in the dictionary. */
+    94→const GEOGRAPHY_THRESHOLD = 0.7;
+    95→/** Text columns stay dimensions up to this cardinality. */
+    96→const DIMENSION_MAX_DISTINCT = 50;
+    97→/** A numeric column counts as a key when its values are exactly unique. */
+    98→const NEAR_UNIQUE_RATIO = 0.95;
+    99→/** Histogram bins used for numeric columns. */
+   100→const HISTOGRAM_BINS = 16;
+   101→/** One day in milliseconds (UTC day arithmetic). */
+   102→const DAY_MS = 86400000;
+   103→
+   104→/**
+   105→ * Curated geography dictionary — continents, the ~60 most common world
+   106→ * countries (with aliases), the US states and generic region labels.
+   107→ * Values are matched case-insensitively after trimming.
+   108→ */
+   109→const GEO_DICTIONARY = new Set<string>([
+   110→  // continents
+   111→  "africa", "antarctica", "asia", "europe", "north america", "south america", "oceania",
+   112→  // generic regions
+   113→  "north", "south", "east", "west", "central", "northern", "southern", "eastern",
+   114→  "western", "emea", "apac", "latam", "global", "national", "regional",
+   115→  // world countries (with common aliases)
+   116→  "united states", "united states of america", "usa", "us", "u.s.", "america",
+   117→  "canada", "mexico", "brazil", "argentina", "chile", "colombia", "peru",
+   118→  "venezuela", "uruguay", "ecuador", "bolivia", "paraguay",
+   119→  "united kingdom", "uk", "u.k.", "great britain", "britain", "england", "scotland",
+   120→  "wales", "northern ireland", "ireland",
+   121→  "france", "germany", "italy", "spain", "portugal", "netherlands", "the netherlands",
+   122→  "belgium", "switzerland", "austria", "sweden", "norway", "denmark", "finland",
+   123→  "iceland", "luxembourg", "monaco", "greece", "turkey", "russia", "ukraine",
+   124→  "poland", "czech republic", "czechia", "hungary", "romania", "bulgaria", "croatia",
+   125→  "slovakia", "slovenia", "estonia", "latvia", "lithuania", "serbia", "belarus",
+   126→  "china", "japan", "india", "south korea", "korea", "north korea", "taiwan",
+   127→  "hong kong", "singapore", "indonesia", "malaysia", "thailand", "vietnam",
+   128→  "philippines", "pakistan", "bangladesh", "sri lanka", "nepal",
+   129→  "saudi arabia", "united arab emirates", "uae", "qatar", "kuwait", "bahrain",
+   130→  "oman", "israel", "jordan", "lebanon",
+   131→  "australia", "new zealand",
+   132→  "egypt", "nigeria", "kenya", "south africa", "morocco", "ghana", "ethiopia",
+   133→  "tanzania", "uganda", "zimbabwe", "senegal", "ivory coast",
+   134→  // US states (+ DC)
+   135→  "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
+   136→  "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
+   137→  "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
+   138→  "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada",
+   139→  "new hampshire", "new jersey", "new mexico", "new york", "north carolina",
+   140→  "north dakota", "ohio", "oklahoma", "oregon", "pennsylvania", "rhode island",
+   141→  "south carolina", "south dakota", "tennessee", "texas", "utah", "vermont",
+   142→  "virginia", "washington", "west virginia", "wisconsin", "wyoming",
+   143→  "district of columbia",
+   144→]);
+   145→
+   146→/* ------------------------------------------------------------------ *
+   147→ * Date parsing (shared by inference and normalisation)
+   148→ * ------------------------------------------------------------------ */
+   149→
+   150→/** Sanity-check a calendar date via a round-trip through Date.UTC. */
+   151→function isValidDate(y: number, m: number, d: number): boolean {
+   152→  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+   153→  const dt = new Date(Date.UTC(y, m - 1, d));
+   154→  return (
+   155→    dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+   156→  );
+   157→}
+   158→
+   159→/** Format y / m / d as a zero-padded ISO string (YYYY-MM-DD). */
+   160→function isoOf(y: number, m: number, d: number): string {
+   161→  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+   162→}
+   163→
+   164→/**
+   165→ * Parse a raw string into an ISO date (YYYY-MM-DD) or null.
+   166→ *
+   167→ * Accepted: Date objects (elsewhere), YYYY-MM-DD, YYYY/MM/DD,
+   168→ * MM/DD/YYYY and DD-MM-YYYY when the first component is > 12
+   169→ * (otherwise the day/month reading is ambiguous and yields null).
+   170→ */
+   171→function parseDateValue(raw: string): string | null {
+   172→  const s = raw.trim();
+   173→  let m = ISO_DATE_RE.exec(s);
+   174→  if (m) {
+   175→    const y = Number(m[1]);
+   176→    const mo = Number(m[2]);
+   177→    const d = Number(m[3]);
+   178→    return isValidDate(y, mo, d) ? isoOf(y, mo, d) : null;
+   179→  }
+   180→  m = US_DATE_RE.exec(s);
+   181→  if (m) {
+   182→    const mo = Number(m[1]);
+   183→    const d = Number(m[2]);
+   184→    const y = Number(m[3]);
+   185→    return isValidDate(y, mo, d) ? isoOf(y, mo, d) : null;
+   186→  }
+   187→  m = EU_DATE_RE.exec(s);
+   188→  if (m) {
+   189→    const d = Number(m[1]);
+   190→    if (d <= 12) return null; // ambiguous with MM-DD-YYYY
+   191→    const mo = Number(m[2]);
+   192→    const y = Number(m[3]);
+   193→    return isValidDate(y, mo, d) ? isoOf(y, mo, d) : null;
+   194→  }
+   195→  return null;
+   196→}
+   197→
+   198→/** Source date shapes recognised for the dateFormat hint. */
+   199→const ISO_DASH_DATE_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$/;
+   200→const ISO_SLASH_DATE_RE = /^(\d{4})\/(\d{1,2})\/(\d{1,2})(?:[T ].*)?$/;
+   201→
+   202→/** Map a raw date string to the source shape label it matched, if any. */
+   203→function dateFormatLabel(raw: string): string | null {
+   204→  const s = raw.trim();
+   205→  if (ISO_DASH_DATE_RE.test(s)) return "YYYY-MM-DD";
+   206→  if (ISO_SLASH_DATE_RE.test(s)) return "YYYY/MM/DD";
+   207→  if (US_DATE_RE.test(s)) return "MM/DD/YYYY";
+   208→  if (EU_DATE_RE.test(s)) return "DD-MM-YYYY";
+   209→  return null;
+   210→}
+   211→
+   212→/** True for values considered "null" while sampling / normalising. */
+   213→function isNullish(raw: unknown): boolean {
+   214→  return (
+   215→    raw === null ||
+   216→    raw === undefined ||
+   217→    (typeof raw === "string" && raw.trim() === "")
+   218→  );
+   219→}
+   220→
+   221→/* ------------------------------------------------------------------ *
+   222→ * Extended numeric families (currency / percent / negatives)
+   223→ * ------------------------------------------------------------------ */
+   224→
+   225→/** Per-parse context: EU decimal-comma mode for semicolon-delimited files. */
+   226→export interface InferenceContext {
+   227→  euDecimalComma?: boolean;
+   228→}
+   229→
+   230→/** Presentation families recognised beyond the plain numeric literal. */
+   231→type NumericFamily = "plain" | "currency" | "percent";
+   232→
+   233→/** One parsed numeric form: value, family and currency symbol if any. */
+   234→interface NumericForm {
+   235→  value: number;
+   236→  family: NumericFamily;
+   237→  symbol?: string;
+   238→}
+   239→
+   240→/**
+   241→ * Parse a string into a numeric form. Beyond the strict literal this
+   242→ * accepts currency (leading / trailing symbol or 3-letter code), percent
+   243→ * ("42%" → 42) and parenthesised negatives ("(1,234)" → -1234). EU
+   244→ * decimal-comma values ("1.234,56") are only accepted when the caller
+   245→ * enabled them — they win over the US thousands reading of the same text,
+   246→ * which is the correct reading inside a semicolon-delimited file.
+   247→ */
+   248→function parseNumericForm(raw: string, ctx?: InferenceContext): NumericForm | null {
+   249→  const s = raw.trim();
+   250→  if (s === "") return null;
+   251→
+   252→  if (ctx?.euDecimalComma && EU_DECIMAL_RE.test(s)) {
+   253→    const value = Number(s.replace(/\./g, "").replace(",", "."));
+   254→    return Number.isFinite(value) ? { value, family: "plain" } : null;
+   255→  }
+   256→  if (NUMBER_RE.test(s)) {
+   257→    const value = Number(s.replace(/,/g, ""));
+   258→    return Number.isFinite(value) ? { value, family: "plain" } : null;
+   259→  }
+   260→  {
+   261→    const m = PERCENT_RE.exec(s);
+   262→    if (m) {
+   263→      const value = Number(m[1].replace(/,/g, ""));
+   264→      if (Number.isFinite(value)) return { value, family: "percent" };
+   265→      return null;
+   266→    }
+   267→  }
+   268→  {
+   269→    const m = CURRENCY_LEAD_RE.exec(s);
+   270→    if (m) {
+   271→      const value = Number(m[1].replace(/,/g, ""));
+   272→      if (Number.isFinite(value)) return { value, family: "currency", symbol: s.charAt(0) };
+   273→    }
+   274→  }
+   275→  {
+   276→    const m = CURRENCY_TRAIL_RE.exec(s);
+   277→    if (m) {
+   278→      const value = Number(m[1].replace(/,/g, ""));
+   279→      if (Number.isFinite(value)) return { value, family: "currency", symbol: s.charAt(s.length - 1) };
+   280→    }
+   281→  }
+   282→  {
+   283→    const m = CURRENCY_CODE_LEAD_RE.exec(s);
+   284→    if (m) {
+   285→      const value = Number(m[2].replace(/,/g, ""));
+   286→      if (Number.isFinite(value)) return { value, family: "currency", symbol: m[1] };
+   287→    }
+   288→  }
+   289→  {
+   290→    const m = CURRENCY_CODE_TRAIL_RE.exec(s);
+   291→    if (m) {
+   292→      const value = Number(m[1].replace(/,/g, ""));
+   293→      if (Number.isFinite(value)) return { value, family: "currency", symbol: m[2] };
+   294→    }
+   295→  }
+   296→  {
+   297→    const m = PARENTHESIZED_RE.exec(s);
+   298→    if (m) {
+   299→      const inner = parseNumericForm(m[1], ctx);
+   300→      if (inner !== null) return { ...inner, value: -inner.value };
+   301→    }
+   302→  }
+   303→  return null;
+   304→}
+   305→
+   306→/* ------------------------------------------------------------------ *
+   307→ * Normalisation
+   308→ * ------------------------------------------------------------------ */
+   309→
+   310→/**
+   311→ * Convert one raw cell into the canonical CellValue for its column type.
+   312→ * Values that do not fit the inferred type (or NaN/Infinity) become null.
+   313→ * Number columns accept the extended families (currency, percent,
+   314→ * parenthesised negatives, EU decimals when the context enables them).
+   315→ */
+   316→export function normalizeCell(raw: unknown, type: ColumnType, ctx?: InferenceContext): CellValue {
+   317→  if (isNullish(raw)) return null;
+   318→
+   319→  switch (type) {
+   320→    case "number": {
+   321→      if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+   322→      if (typeof raw === "string") {
+   323→        const form = parseNumericForm(raw, ctx);
+   324→        return form !== null && Number.isFinite(form.value) ? form.value : null;
+   325→      }
+   326→      return null;
+   327→    }
+   328→    case "date": {
+   329→      if (raw instanceof Date) {
+   330→        return Number.isNaN(raw.getTime()) ? null : raw.toISOString().slice(0, 10);
+   331→      }
+   332→      if (typeof raw === "string") return parseDateValue(raw);
+   333→      return null;
+   334→    }
+   335→    case "boolean": {
+   336→      if (typeof raw === "boolean") return raw;
+   337→      if (typeof raw === "string") {
+   338→        const s = raw.trim().toLowerCase();
+   339→        if (s === "true") return true;
+   340→        if (s === "false") return false;
+   341→      }
+   342→      return null;
+   343→    }
+   344→    default: {
+   345→      // "text" and "unknown" fall back to trimmed strings
+   346→      const s = typeof raw === "string" ? raw : String(raw);
+   347→      const t = s.trim();
+   348→      return t === "" ? null : t;
+   349→    }
+   350→  }
+   351→}
+   352→
+   353→/* ------------------------------------------------------------------ *
+   354→ * Type inference
+   355→ * ------------------------------------------------------------------ */
+   356→
+   357→/** Classify one raw value; at most one family can match. */
+   358→function classifyValue(raw: unknown): "number" | "date" | "boolean" | null {
+   359→  if (typeof raw === "number") return Number.isFinite(raw) ? "number" : null;
+   360→  if (typeof raw === "boolean") return "boolean";
+   361→  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : "date";
+   362→  if (typeof raw === "string") {
+   363→    const s = raw.trim();
+   364→    if (s === "") return null;
+   365→    if (NUMBER_RE.test(s)) return "number";
+   366→    const lower = s.toLowerCase();
+   367→    if (lower === "true" || lower === "false") return "boolean";
+   368→    if (parseDateValue(s) !== null) return "date";
+   369→  }
+   370→  return null;
+   371→}
+   372→
+   373→/**
+   374→ * Infer the ColumnType of a column from its raw values: the first 2000
+   375→ * non-null values are sampled and the winning family needs >= 95%
+   376→ * agreement. Zero non-null values → "unknown"; anything mixed → "text".
+   377→ * (Phase-1 behaviour, unchanged: currency / percent stay text here.)
+   378→ */
+   379→export function inferColumnType(values: unknown[]): ColumnType {
+   380→  let numberHits = 0;
+   381→  let dateHits = 0;
+   382→  let booleanHits = 0;
+   383→  let total = 0;
+   384→
+   385→  for (const raw of values) {
+   386→    if (total >= INFERENCE_SAMPLE) break;
+   387→    if (isNullish(raw)) continue;
+   388→    total++;
+   389→    const kind = classifyValue(raw);
+   390→    if (kind === "number") numberHits++;
+   391→    else if (kind === "date") dateHits++;
+   392→    else if (kind === "boolean") booleanHits++;
+   393→  }
+   394→
+   395→  if (total === 0) return "unknown";
+   396→  if (numberHits / total >= CONFIDENCE) return "number";
+   397→  if (dateHits / total >= CONFIDENCE) return "date";
+   398→  if (booleanHits / total >= CONFIDENCE) return "boolean";
+   399→  return "text";
+   400→}
+   401→
+   402→/**
+   403→ * Extended classifier used by the phase-2 family vote and by header
+   404→ * detection: the plain families plus currency / percent / EU decimals.
+   405→ */
+   406→function classifyExtended(raw: unknown, ctx?: InferenceContext): "number" | "date" | "boolean" | null {
+   407→  if (typeof raw === "number") return Number.isFinite(raw) ? "number" : null;
+   408→  if (typeof raw === "boolean") return "boolean";
+   409→  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : "date";
+   410→  if (typeof raw === "string") {
+   411→    const s = raw.trim();
+   412→    if (s === "") return null;
+   413→    if (parseNumericForm(s, ctx) !== null) return "number";
+   414→    const lower = s.toLowerCase();
+   415→    if (lower === "true" || lower === "false") return "boolean";
+   416→    if (parseDateValue(s) !== null) return "date";
+   417→  }
+   418→  return null;
+   419→}
+   420→
+   421→/** Value families used by import-time header detection. */
+   422→export type CellFamily = "number" | "date" | "boolean" | "text" | "empty";
+   423→
+   424→/** Classify one raw cell into a display family (null-ish cells are "empty"). */
+   425→export function cellFamily(raw: unknown, ctx?: InferenceContext): CellFamily {
+   426→  if (isNullish(raw)) return "empty";
+   427→  if (typeof raw === "number") return Number.isFinite(raw) ? "number" : "empty";
+   428→  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? "empty" : "date";
+   429→  const kind = classifyExtended(raw, ctx);
+   430→  if (kind === "number") return "number";
+   431→  if (kind === "date") return "date";
+   432→  if (kind === "boolean") return "boolean";
+   433→  return "text";
+   434→}
+   435→
+   436→/** Inference result with the presentation / format hints of phase 2. */
+   437→export interface ColumnInference {
+   438→  type: ColumnType;
+   439→  presentation?: NumericPresentation;
+   440→  currencySymbol?: string;
+   441→  dateFormat?: string;
+   442→}
+   443→
+   444→/** Most frequent key of a counter map (ties keep insertion order). */
+   445→function modalOf(map: Map<string, number>): string | undefined {
+   446→  let best: string | undefined;
+   447→  let hits = 0;
+   448→  for (const [key, count] of map) {
+   449→    if (best === undefined || count > hits) {
+   450→      best = key;
+   451→      hits = count;
+   452→    }
+   453→  }
+   454→  return best;
+   455→}
+   456→
+   457→/**
+   458→ * Full column inference: the phase-1 family vote (same sampling and 95%
+   459→ * agreement, but currency / percent / EU values count as numbers) plus
+   460→ * presentation detection ("currency" / "percent" at ≥ 80% family share,
+   461→ * otherwise integer vs decimal) and the winning source date format.
+   462→ */
+   463→export function inferColumnFull(values: unknown[], ctx?: InferenceContext): ColumnInference {
+   464→  let total = 0;
+   465→  let numberHits = 0;
+   466→  let dateHits = 0;
+   467→  let booleanHits = 0;
+   468→
+   469→  // presentation accumulators over the same sampled values
+   470→  let currencyHits = 0;
+   471→  let percentHits = 0;
+   472→  let fractionalHits = 0;
+   473→  const symbols = new Map<string, number>();
+   474→  const dateFormats = new Map<string, number>();
+   475→
+   476→  for (const raw of values) {
+   477→    if (total >= INFERENCE_SAMPLE) break;
+   478→    if (isNullish(raw)) continue;
+   479→    total++;
+   480→    const kind = classifyExtended(raw, ctx);
+   481→    if (kind === "number") {
+   482→      numberHits++;
+   483→      if (typeof raw === "number") {
+   484→        if (raw % 1 !== 0) fractionalHits++;
+   485→      } else if (typeof raw === "string") {
+   486→        const form = parseNumericForm(raw, ctx);
+   487→        if (form !== null) {
+   488→          if (form.value % 1 !== 0) fractionalHits++;
+   489→          if (form.family === "currency") {
+   490→            currencyHits++;
+   491→            if (form.symbol !== undefined) {
+   492→              symbols.set(form.symbol, (symbols.get(form.symbol) ?? 0) + 1);
+   493→            }
+   494→          } else if (form.family === "percent") {
+   495→            percentHits++;
+   496→          }
+   497→        }
+   498→      }
+   499→    } else if (kind === "date") {
+   500→      dateHits++;
+   501→      if (typeof raw === "string") {
+   502→        const label = dateFormatLabel(raw);
+   503→        if (label !== null) {
+   504→          dateFormats.set(label, (dateFormats.get(label) ?? 0) + 1);
+   505→        }
+   506→      }
+   507→    } else if (kind === "boolean") {
+   508→      booleanHits++;
+   509→    }
+   510→  }
+   511→
+   512→  if (total === 0) return { type: "unknown" };
+   513→
+   514→  let type: ColumnType = "text";
+   515→  if (numberHits / total >= CONFIDENCE) type = "number";
+   516→  else if (dateHits / total >= CONFIDENCE) type = "date";
+   517→  else if (booleanHits / total >= CONFIDENCE) type = "boolean";
+   518→
+   519→  const result: ColumnInference = { type };
+   520→
+   521→  if (type === "number") {
+   522→    if (currencyHits / total >= PRESENTATION_THRESHOLD) {
+   523→      result.presentation = "currency";
+   524→      result.currencySymbol = modalOf(symbols);
+   525→    } else if (percentHits / total >= PRESENTATION_THRESHOLD) {
+   526→      result.presentation = "percent";
+   527→    } else {
+   528→      result.presentation = fractionalHits === 0 ? "integer" : "decimal";
+   529→    }
+   530→  }
+   531→
+   532→  if (type === "date") {
+   533→    result.dateFormat = modalOf(dateFormats);
+   534→  }
+   535→
+   536→  return result;
+   537→}
+   538→
+   539→/* ------------------------------------------------------------------ *
+   540→ * Semantic roles
+   541→ * ------------------------------------------------------------------ */
+   542→
+   543→/** Facts the deterministic semantic-role decision needs. */
+   544→export interface RoleFacts {
+   545→  name: string;
+   546→  type: ColumnType;
+   547→  rowCount: number;
+   548→  /** distinct count, or null when capped / unavailable */
+   549→  distinct: number | null;
+   550→  /** top distinct text values by frequency (geography probe, ≤ 20) */
+   551→  topValues: string[];
+   552→  /** first non-null values probed for UUID shape */
+   553→  uuidProbe: string[];
+   554→}
+   555→
+   556→/**
+   557→ * Decide a column's semantic role from its name, type and value shape —
+   558→ * pure and deterministic. Priority: date, flag, identifier (naming, UUID
+   559→ * shape, or values exactly unique per row), geography, then the numeric /
+   560→ * text cardinality rules.
+   561→ */
+   562→export function decideSemanticRole(facts: RoleFacts): SemanticRole {
+   563→  if (facts.type === "date") return "date";
+   564→  if (facts.type === "boolean") return "flag";
+   565→
+   566→  if (IDENTIFIER_NAME_RE.test(facts.name)) return "identifier";
+   567→  if (facts.uuidProbe.length > 0) {
+   568→    let uuidHits = 0;
+   569→    for (const value of facts.uuidProbe) {
+   570→      if (UUID_RE.test(value)) uuidHits++;
+   571→    }
+   572→    if (uuidHits / facts.uuidProbe.length >= 0.5) return "identifier";
+   573→  }
+   574→  if (
+   575→    facts.type !== "unknown" &&
+   576→    facts.rowCount > 20 &&
+   577→    facts.distinct !== null &&
+   578→    facts.distinct === facts.rowCount
+   579→  ) {
+   580→    return "identifier";
+   581→  }
+   582→
+   583→  if (facts.type === "text") {
+   584→    if (facts.topValues.length > 0) {
+   585→      let geoHits = 0;
+   586→      for (const value of facts.topValues) {
+   587→        if (GEO_DICTIONARY.has(value.trim().toLowerCase())) geoHits++;
+   588→      }
+   589→      if (geoHits / facts.topValues.length >= GEOGRAPHY_THRESHOLD) return "geography";
+   590→    }
+   591→    if (
+   592→      facts.distinct !== null &&
+   593→      facts.distinct >= 2 &&
+   594→      facts.distinct <= DIMENSION_MAX_DISTINCT
+   595→    ) {
+   596→      return "dimension";
+   597→    }
+   598→    return "text";
+   599→  }
+   600→
+   601→  if (facts.type === "number") {
+   602→    // Near-unique numeric columns behave like row keys — but only a column
+   603→    // whose values are exactly unique per row is treated as a key; nearly
+   604→    // unique measures (prices, revenues) stay analysable.
+   605→    if (
+   606→      facts.rowCount > 20 &&
+   607→      facts.distinct !== null &&
+   608→      facts.distinct / facts.rowCount >= NEAR_UNIQUE_RATIO &&
+   609→      facts.distinct === facts.rowCount
+   610→    ) {
+   611→      return "identifier";
+   612→    }
+   613→    return "measure";
+   614→  }
+   615→
+   616→  return facts.type === "unknown" ? "unknown" : "text";
+   617→}
+   618→
+   619→/* ------------------------------------------------------------------ *
+   620→ * Profiling
+   621→ * ------------------------------------------------------------------ */
+   622→
+   623→/**
+   624→ * Quantile of a SORTED numeric array via linear interpolation between the
+   625→ * closest ranks — the same interpolation the median uses, so p50 equals
+   626→ * the reported median.
+   627→ */
+   628→function quantileOf(sorted: number[], q: number): number {
+   629→  const n = sorted.length;
+   630→  if (n === 0) return 0;
+   631→  if (n === 1) return sorted[0];
+   632→  const pos = (n - 1) * q;
+   633→  const lo = Math.floor(pos);
+   634→  const hi = Math.ceil(pos);
+   635→  if (lo === hi) return sorted[lo];
+   636→  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+   637→}
+   638→
+   639→/** Count values into HISTOGRAM_BINS linear bins across [min, min + span]. */
+   640→function binValues(values: number[], min: number, span: number): number[] {
+   641→  const counts = new Array<number>(HISTOGRAM_BINS).fill(0);
+   642→  for (const v of values) {
+   643→    let index = Math.floor(((v - min) / span) * HISTOGRAM_BINS);
+   644→    if (index >= HISTOGRAM_BINS) index = HISTOGRAM_BINS - 1;
+   645→    if (index < 0) index = 0;
+   646→    counts[index]++;
+   647→  }
+   648→  return counts;
+   649→}
+   650→
+   651→/** Top distinct text values by frequency (the geography probe input). */
+   652→function topGeographyProbe(freq: Map<string, number>): string[] {
+   653→  if (freq.size === 0) return [];
+   654→  const entries = [...freq.entries()];
+   655→  entries.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+   656→  return entries.slice(0, GEOGRAPHY_PROBE_SIZE).map(([value]) => value);
+   657→}
+   658→
+   659→const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+   660→
+   661→/** Days between two ISO dates via Date.UTC (timezone-safe). */
+   662→function spanInDays(a: string, b: string): number | undefined {
+   663→  const ma = ISO_DAY_RE.exec(a);
+   664→  const mb = ISO_DAY_RE.exec(b);
+   665→  if (ma === null || mb === null) return undefined;
+   666→  const ta = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
+   667→  const tb = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
+   668→  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return undefined;
+   669→  return Math.round((tb - ta) / DAY_MS);
+   670→}
+   671→
+   672→/**
+   673→ * Compute the DatasetProfile for a typed dataset in one pass over the
+   674→ * rows: null counts, capped distinct counts, samples and per-type
+   675→ * statistics. Numbers are returned raw — nothing is rounded; NaN and
+   676→ * Infinity are treated as null.
+   677→ *
+   678→ * PHASE 2 adds, per column: the semantic role, duplicates (non-null
+   679→ * occurrences beyond the distinct count, when countable), quartiles,
+   680→ * IQR and outliers (± 1.5 × IQR), a 16-bin histogram, the date span in
+   681→ * days, the top-values share, and the presentation / format hints
+   682→ * mirrored from the caller's inference results (hints).
+   683→ */
+   684→export function profileDataset(
+   685→  columns: DataColumn[],
+   686→  rows: CellValue[][],
+   687→  hints?: Map<string, ColumnInference>,
+   688→): DatasetProfile {
+   689→  const rowCount = rows.length;
+   690→  const heavyStats = rowCount <= HEAVY_STATS_ROW_LIMIT;
+   691→  const profiles: ColumnProfile[] = [];
+   692→
+   693→  for (let c = 0; c < columns.length; c++) {
+   694→    const col = columns[c];
+   695→    let nulls = 0;
+   696→    const sample: CellValue[] = [];
+   697→    const uuidProbe: string[] = [];
+   698→
+   699→    // distinct counting (capped)
+   700→    let distinctSet: Set<CellValue> | null = new Set();
+   701→    let distinctCapped = false;
+   702→
+   703→    // number accumulators
+   704→    let min = Infinity;
+   705→    let max = -Infinity;
+   706→    let sum = 0;
+   707→    let sumSq = 0;
+   708→    let numericCount = 0;
+   709→    const numericValues: number[] = []; // sorted copy for the median & quartiles
+   710→
+   711→    // text accumulators
+   712→    const freq = new Map<string, number>();
+   713→    let totalLength = 0;
+   714→    let textCount = 0;
+   715→
+   716→    // date accumulators
+   717→    let minDate: string | null = null;
+   718→    let maxDate: string | null = null;
+   719→
+   720→    // boolean accumulators
+   721→    let trueCount = 0;
+   722→    let falseCount = 0;
+   723→
+   724→    for (let r = 0; r < rowCount; r++) {
+   725→      const v = (rows[r] !== undefined ? rows[r][c] : null) ?? null;
+   726→      if (v === null || (typeof v === "number" && !Number.isFinite(v))) {
+   727→        nulls++;
+   728→        continue;
+   729→      }
+   730→
+   731→      if (distinctSet !== null) {
+   732→        distinctSet.add(v);
+   733→        if (distinctSet.size > DISTINCT_CAP) {
+   734→          distinctCapped = true;
+   735→          distinctSet = null; // stop adding beyond the cap
+   736→        }
+   737→      }
+   738→      if (sample.length < SAMPLE_SIZE) sample.push(v);
+   739→      if (uuidProbe.length < UUID_PROBE_SIZE && typeof v === "string") uuidProbe.push(v);
+   740→
+   741→      switch (col.type) {
+   742→        case "number": {
+   743→          if (typeof v === "number") {
+   744→            if (v < min) min = v;
+   745→            if (v > max) max = v;
+   746→            sum += v;
+   747→            sumSq += v * v;
+   748→            numericCount++;
+   749→            if (heavyStats) numericValues.push(v);
+   750→          }
+   751→          break;
+   752→        }
+   753→        case "text": {
+   754→          const s = typeof v === "string" ? v : String(v);
+   755→          freq.set(s, (freq.get(s) ?? 0) + 1);
+   756→          totalLength += s.length;
+   757→          textCount++;
+   758→          break;
+   759→        }
+   760→        case "date": {
+   761→          const s = typeof v === "string" ? v : String(v);
+   762→          if (minDate === null || s < minDate) minDate = s; // ISO compares lexicographically
+   763→          if (maxDate === null || s > maxDate) maxDate = s;
+   764→          break;
+   765→        }
+   766→        case "boolean": {
+   767→          if (v === true) trueCount++;
+   768→          else if (v === false) falseCount++;
+   769→          break;
+   770→        }
+   771→        default:
+   772→          break; // "unknown": only generic stats
+   773→      }
+   774→    }
+   775→
+   776→    const profile: ColumnProfile = {
+   777→      name: col.name,
+   778→      type: col.type,
+   779→      nulls,
+   780→      distinct: distinctSet ? distinctSet.size : null,
+   781→      distinctCapped,
+   782→      sample,
+   783→    };
+   784→
+   785→    if (col.type === "number" && numericCount > 0) {
+   786→      profile.min = min;
+   787→      profile.max = max;
+   788→      profile.mean = sum / numericCount;
+   789→      profile.sum = sum;
+   790→      if (heavyStats) {
+   791→        numericValues.sort((a, b) => a - b);
+   792→        const mid = numericValues.length >> 1;
+   793→        profile.median =
+   794→          numericValues.length % 2 === 1
+   795→            ? numericValues[mid]
+   796→            : (numericValues[mid - 1] + numericValues[mid]) / 2;
+   797→        // population standard deviation
+   798→        const variance = Math.max(0, sumSq / numericCount - (sum / numericCount) ** 2);
+   799→        profile.stdDev = Math.sqrt(variance);
+   800→
+   801→        // ---- Phase 2: quartiles, outliers, histogram --------------------
+   802→        const p25 = quantileOf(numericValues, 0.25);
+   803→        const p75 = quantileOf(numericValues, 0.75);
+   804→        profile.p25 = p25;
+   805→        profile.p75 = p75;
+   806→        profile.iqr = p75 - p25;
+   807→        if (profile.iqr > 0) {
+   808→          const low = p25 - 1.5 * profile.iqr;
+   809→          const high = p75 + 1.5 * profile.iqr;
+   810→          let outlierCount = 0;
+   811→          for (const v of numericValues) {
+   812→            if (v < low || v > high) outlierCount++;
+   813→          }
+   814→          profile.outlierCount = outlierCount;
+   815→          profile.outlierPercent = (outlierCount / numericValues.length) * 100;
+   816→        } // IQR = 0: constant columns are never flagged as outliers
+   817→        const span = max - min;
+   818→        profile.histogram =
+   819→          span > 0
+   820→            ? { start: min, end: max, counts: binValues(numericValues, min, span) }
+   821→            : { start: min, end: max, counts: [numericValues.length] };
+   822→      }
+   823→    }
+   824→
+   825→    if (col.type === "text") {
+   826→      const entries = [...freq.entries()];
+   827→      entries.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+   828→      profile.topValues = entries.slice(0, TOP_VALUES).map(([value, count]) => ({
+   829→        value,
+   830→        count,
+   831→      }));
+   832→      profile.avgLength = textCount > 0 ? totalLength / textCount : 0;
+   833→      if (textCount > 0) {
+   834→        let topSum = 0;
+   835→        for (const { count } of profile.topValues) topSum += count;
+   836→        profile.topValuesShare = topSum / textCount;
+   837→      }
+   838→    }
+   839→
+   840→    if (col.type === "date") {
+   841→      profile.minDate = minDate ?? undefined;
+   842→      profile.maxDate = maxDate ?? undefined;
+   843→      if (minDate !== null && maxDate !== null) {
+   844→        profile.dateSpanDays = spanInDays(minDate, maxDate);
+   845→      }
+   846→    }
+   847→
+   848→    if (col.type === "boolean") {
+   849→      profile.trueCount = trueCount;
+   850→      profile.falseCount = falseCount;
+   851→    }
+   852→
+   853→    // ---- Phase 2: presentation mirror, duplicates, role ----------------
+   854→    const hint = hints?.get(col.name);
+   855→    if (hint !== undefined) {
+   856→      if (hint.presentation !== undefined) profile.presentation = hint.presentation;
+   857→      if (hint.currencySymbol !== undefined) profile.currencySymbol = hint.currencySymbol;
+   858→      if (hint.dateFormat !== undefined) profile.dateFormat = hint.dateFormat;
+   859→    }
+   860→    if (distinctSet !== null) {
+   861→      profile.duplicates = rowCount - nulls - distinctSet.size;
+   862→    }
+   863→    profile.role = decideSemanticRole({
+   864→      name: col.name,
+   865→      type: col.type,
+   866→      rowCount,
+   867→      distinct: profile.distinct,
+   868→      topValues: topGeographyProbe(freq),
+   869→      uuidProbe,
+   870→    });
+   871→
+   872→    profiles.push(profile);
+   873→  }
+   874→
+   875→  return { rowCount, columnCount: columns.length, columns: profiles };
+   876→}
+   877→

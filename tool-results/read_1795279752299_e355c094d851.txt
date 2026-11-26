@@ -1,0 +1,702 @@
+    50→    50→    }
+    51→    51→    return { ...n, id, groupId: n.groupId ? (groupIdMap.get(n.groupId) ?? null) : null };
+    52→    52→  });
+    53→    53→}
+    54→    54→
+    55→    55→interface DesignState {
+    56→    56→  /* ---- session ---- */
+    57→    57→  projectId: string | null;
+    58→    58→  doc: DashboardDoc | null;
+    59→    59→  canvas: CanvasDoc;
+    60→    60→  activePage: number;
+    61→    61→  saveState: SaveState;
+    62→    62→  savedAt: number | null;
+    63→    63→
+    64→    64→  /* ---- interaction ---- */
+    65→    65→  selection: string[];
+    66→    66→  clipboard: CanvasNode[] | null;
+    67→    67→  editingTextId: string | null;
+    68→    68→  zoom: number;
+    69→    69→  pan: { x: number; y: number };
+    70→    70→  preview: boolean;
+    71→    71→  snapToGrid: boolean;
+    72→    72→  /** increments whenever the viewport should re-fit the page */
+    73→    73→  fitSignal: number;
+    74→    74→  /** the keyboard shortcuts reference card */
+    75→    75→  shortcutsOpen: boolean;
+    76→    76→  /** mobile: the properties overlay */
+    77→    77→  mobilePropertiesOpen: boolean;
+    78→    78→  /** filterNodeId → chosen value ("__all__" for everything) */
+    79→    79→  filterValues: Record<string, string>;
+    80→    80→
+    81→    81→  /* ---- history ---- */
+    82→    82→  past: Snapshot[];
+    83→    83→  future: Snapshot[];
+    84→    84→
+    85→    85→  /* ---- actions: session ---- */
+    86→    86→  openSession: (project: ProjectMeta, doc: DashboardDoc, canvas: CanvasDoc) => void;
+    87→    87→  syncFromGeneration: (doc: DashboardDoc, canvas: CanvasDoc) => void;
+    88→    88→  closeSession: () => void;
+    89→    89→  persistNow: () => Promise<void>;
+    90→    90→
+    91→    91→  /* ---- actions: pages ---- */
+    92→    92→  addPage: () => void;
+    93→    93→  duplicatePage: (index: number) => void;
+    94→    94→  deletePage: (index: number) => void;
+    95→    95→  renamePage: (index: number, name: string) => void;
+    96→    96→  setActivePage: (index: number) => void;
+    97→    97→
+    98→    98→  /* ---- actions: selection ---- */
+    99→    99→  select: (ids: string[]) => void;
+   100→   100→  toggleSelect: (id: string) => void;
+   101→   101→  selectAll: () => void;
+   102→   102→  clearSelection: () => void;
+   103→   103→  selectDeep: (id: string) => void;
+   104→   104→
+   105→   105→  /* ---- actions: elements ---- */
+   106→   106→  addElementAt: (kind: NodeKind, variant: string | undefined, at?: { x: number; y: number }) => CanvasNode | null;
+   107→   107→  updateNode: (id: string, patch: Partial<CanvasNode>) => void;
+   108→   108→  updateNodes: (ids: string[], patch: Partial<CanvasNode>) => void;
+   109→   109→  /** patch the frame style of many elements in one history entry */
+   110→   110→  patchStyles: (ids: string[], patch: Partial<ElementStyle>) => void;
+   111→   111→  moveNodes: (patches: { id: string; x: number; y: number }[]) => void;
+   112→   112→  geometryNodes: (patches: { id: string; x: number; y: number; width: number; height: number }[]) => void;
+   113→   113→  deleteSelection: () => void;
+   114→   114→  copySelection: () => void;
+   115→   115→  cutSelection: () => void;
+   116→   116→  paste: () => void;
+   117→   117→  duplicateSelection: () => void;
+   118→   118→  groupSelection: () => void;
+   119→   119→  ungroupSelection: () => void;
+   120→   120→  reorderSelection: (dir: "front" | "back" | "forward" | "backward") => void;
+   121→   121→  moveLayerUnit: (dragId: string, targetId: string, position: "before" | "after") => void;
+   122→   122→  alignSelection: (axis: AlignAxis) => void;
+   123→   123→  renameNode: (id: string, name: string) => void;
+   124→   124→  toggleNodeLock: (id: string) => void;
+   125→   125→  toggleNodeHidden: (id: string) => void;
+   126→   126→
+   127→   127→  /* ---- actions: document ---- */
+   128→   128→  setCanvas: (patch: Partial<CanvasDoc>) => void;
+   129→   129→  setDocMeta: (patch: { title?: string; subtitle?: string | null }) => void;
+   130→   130→
+   131→   131→  /* ---- actions: viewport / modes ---- */
+   132→   132→  setZoom: (zoom: number) => void;
+   133→   133→  zoomBy: (factor: number) => void;
+   134→   134→  setPan: (x: number, y: number) => void;
+   135→   135→  resetViewport: () => void;
+   136→   136→  setPreview: (v: boolean) => void;
+   137→   137→  setSnapToGrid: (v: boolean) => void;
+   138→   138→  requestFit: () => void;
+   139→   139→  setShortcutsOpen: (v: boolean) => void;
+   140→   140→  setMobilePropertiesOpen: (v: boolean) => void;
+   141→   141→  setFilterValue: (nodeId: string, value: string) => void;
+   142→   142→  setEditingText: (id: string | null) => void;
+   143→   143→
+   144→   144→  /* ---- actions: history ---- */
+   145→   145→  undo: () => void;
+   146→   146→  redo: () => void;
+   147→   147→}
+   148→   148→
+   149→   149→/* ------------------------------------------------------------------ *
+   150→   150→ * Node helpers on the current page
+   151→   151→ * ------------------------------------------------------------------ */
+   152→   152→
+   153→   153→function nodesOf(doc: DashboardDoc | null, page: number): CanvasNode[] {
+   154→   154→  if (!doc || !doc.pages[page]) return [];
+   155→   155→  return doc.pages[page].nodes;
+   156→   156→}
+   157→   157→
+   158→   158→/** Expand ids to include whole groups (clicking a member selects the group). */
+   159→   159→export function expandToGroups(nodes: CanvasNode[], ids: string[]): string[] {
+   160→   160→  const wanted = new Set(ids);
+   161→   161→  const out = new Set<string>();
+   162→   162→  for (const n of nodes) {
+   163→   163→    if (wanted.has(n.id) || (n.groupId && nodes.some((o) => o.groupId === n.groupId && wanted.has(o.id)))) {
+   164→   164→      out.add(n.id);
+   165→   165→    }
+   166→   166→  }
+   167→   167→  return [...out];
+   168→   168→}
+   169→   169→
+   170→   170→/* ------------------------------------------------------------------ *
+   171→   171→ * The store
+   172→   172→ * ------------------------------------------------------------------ */
+   173→   173→
+   174→   174→let persistTimer: ReturnType<typeof setTimeout> | null = null;
+   175→   175→
+   176→   176→export const useDesignStore = create<DesignState>()((set, get) => {
+   177→   177→  /** Push the current document onto the history ledger (call BEFORE mutating). */
+   178→   178→  function ledger(): boolean {
+   179→   179→    const { doc, canvas, activePage, past } = get();
+   180→   180→    if (!doc) return false;
+   181→   181→    const snapshot: Snapshot = {
+   182→   182→      doc: structuredClone(doc),
+   183→   183→      canvas: structuredClone(canvas),
+   184→   184→      activePage,
+   185→   185→    };
+   186→   186→    const nextPast = [...past, snapshot];
+   187→   187→    if (nextPast.length > HISTORY_LIMIT) nextPast.shift();
+   188→   188→    set({ past: nextPast, future: [] });
+   189→   189→    return true;
+   190→   190→  }
+   191→   191→
+   192→   192→  /** Debounced persistence to the project record; mirrors into the editor store. */
+   193→   193→  function schedulePersist() {
+   194→   194→    const { projectId, doc, canvas, saveState } = get();
+   195→   195→    if (!projectId || !doc) return;
+   196→   196→    set({ saveState: saveState === "saved" ? "dirty" : "dirty" });
+   197→   197→    if (persistTimer) clearTimeout(persistTimer);
+   198→   198→    persistTimer = setTimeout(() => {
+   199→   199→      persistTimer = null;
+   200→   200→      void get()
+   201→   201→        .persistNow()
+   202→   202→        .catch(() => undefined);
+   203→   203→    }, 700);
+   204→   204→  }
+   205→   205→
+   206→   206→  function commitNewDoc(doc: DashboardDoc, extra: Partial<DesignState> = {}) {
+   207→   207→    set({ doc, ...extra });
+   208→   208→    schedulePersist();
+   209→   209→  }
+   210→   210→
+   211→   211→  function mapPage(
+   212→   212→    doc: DashboardDoc,
+   213→   213→    page: number,
+   214→   214→    fn: (nodes: CanvasNode[]) => CanvasNode[],
+   215→   215→  ): DashboardDoc {
+   216→   216→    const pages = doc.pages.map((p, i) => (i === page ? { ...p, nodes: fn(p.nodes) } : p));
+   217→   217→    return { ...doc, pages };
+   218→   218→  }
+   219→   219→
+   220→   220→  return {
+   221→   221→    projectId: null,
+   222→   222→    doc: null,
+   223→   223→    canvas: { width: 1600, height: 900, background: "ivory", showGrid: true, title: null },
+   224→   224→    activePage: 0,
+   225→   225→    saveState: "idle",
+   226→   226→    savedAt: null,
+   227→   227→
+   228→   228→    selection: [],
+   229→   229→    clipboard: null,
+   230→   230→    editingTextId: null,
+   231→   231→    zoom: 1,
+   232→   232→    pan: { x: 0, y: 0 },
+   233→   233→    preview: false,
+   234→   234→    snapToGrid: true,
+   235→   235→    fitSignal: 0,
+   236→   236→    shortcutsOpen: false,
+   237→   237→    mobilePropertiesOpen: false,
+   238→   238→    filterValues: {},
+   239→   239→
+   240→   240→    past: [],
+   241→   241→    future: [],
+   242→   242→
+   243→   243→    /* ---- session ---- */
+   244→   244→
+   245→   245→    openSession: (project, doc, canvas) => {
+   246→   246→      if (persistTimer) clearTimeout(persistTimer);
+   247→   247→      persistTimer = null;
+   248→   248→      set({
+   249→   249→        projectId: project.id,
+   250→   250→        doc: migrateDashboardDoc(doc),
+   251→   251→        canvas: { ...canvas },
+   252→   252→        activePage: 0,
+   253→   253→        selection: [],
+   254→   254→        clipboard: null,
+   255→   255→        editingTextId: null,
+   256→   256→        filterValues: {},
+   257→   257→        past: [],
+   258→   258→        future: [],
+   259→   259→        saveState: "saved",
+   260→   260→        savedAt: project.updatedAt,
+   261→   261→        preview: false,
+   262→   262→      });
+   263→   263→    },
+   264→   264→
+   265→   265→    syncFromGeneration: (doc, canvas) => {
+   266→   266→      set({
+   267→   267→        doc: migrateDashboardDoc(doc),
+   268→   268→        canvas: { ...canvas },
+   269→   269→        activePage: 0,
+   270→   270→        selection: [],
+   271→   271→        filterValues: {},
+   272→   272→        past: [],
+   273→   273→        future: [],
+   274→   274→        saveState: "saved",
+   275→   275→        preview: false,
+   276→   276→      });
+   277→   277→    },
+   278→   278→
+   279→   279→    closeSession: () => {
+   280→   280→      if (persistTimer) clearTimeout(persistTimer);
+   281→   281→      persistTimer = null;
+   282→   282→      set({
+   283→   283→        projectId: null,
+   284→   284→        doc: null,
+   285→   285→        selection: [],
+   286→   286→        clipboard: null,
+   287→   287→        editingTextId: null,
+   288→   288→        filterValues: {},
+   289→   289→        past: [],
+   290→   290→        future: [],
+   291→   291→        preview: false,
+   292→   292→        saveState: "idle",
+   293→   293→      });
+   294→   294→    },
+   295→   295→
+   296→   296→    persistNow: async () => {
+   297→   297→      const { projectId, doc, canvas } = get();
+   298→   298→      if (!projectId || !doc) return;
+   299→   299→      set({ saveState: "saving" });
+   300→   300→      try {
+   301→   301→        const meta = await updateProjectDashboard(projectId, doc, canvas);
+   302→   302→        const now = Date.now();
+   303→   303→        // Mirror into the editor store so panels and the status line agree.
+   304→   304→        useEditorStore.setState((s) => ({
+   305→   305→          dashboard: doc,
+   306→   306→          project: s.project
+   307→   307→            ? {
+   308→   308→                ...s.project,
+   309→   309→                dashboard: doc,
+   310→   310→                canvas,
+   311→   311→                ...(meta ? { updatedAt: meta.updatedAt } : {}),
+   312→   312→              }
+   313→   313→            : s.project,
+   314→   314→        }));
+   315→   315→        set({ saveState: "saved", savedAt: now });
+   316→   316→      } catch (error) {
+   317→   317→        console.warn("[atelier] design persistence failed:", error);
+   318→   318→        set({ saveState: "dirty" });
+   319→   319→        toast.error("The board could not be saved", {
+   320→   320→          description: "Your edits remain in this session — try saving again.",
+   321→   321→        });
+   322→   322→      }
+   323→   323→    },
+   324→   324→
+   325→   325→    /* ---- pages ---- */
+   326→   326→
+   327→   327→    addPage: () => {
+   328→   328→      const { doc, activePage } = get();
+   329→   329→      if (!doc) return;
+   330→   330→      if (!ledger()) return;
+   331→   331→      const page = {
+   332→   332→        id: `page-${newElementId()}`,
+   333→   333→        name: `Page ${doc.pages.length + 1}`,
+   334→   334→        nodes: [],
+   335→   335→      };
+   336→   336→      const pages = [...doc.pages.slice(0, activePage + 1), page, ...doc.pages.slice(activePage + 1)];
+   337→   337→      commitNewDoc({ ...doc, pages }, { activePage: activePage + 1, selection: [] });
+   338→   338→    },
+   339→   339→
+   340→   340→    duplicatePage: (index) => {
+   341→   341→      const { doc } = get();
+   342→   342→      if (!doc || !doc.pages[index]) return;
+   343→   343→      if (!ledger()) return;
+   344→   344→      const source = doc.pages[index];
+   345→   345→      const groupIdMap = new Map<string, string>();
+   346→   346→      const copy = {
+   347→   347→        id: `page-${newElementId()}`,
+   348→   348→        name: source.name === "" ? `Page ${doc.pages.length + 1}` : `${source.name} copy`,
+   349→   349→        nodes: reId(source.nodes, groupIdMap),
+   350→   350→      };
+   351→   351→      const pages = [...doc.pages.slice(0, index + 1), copy, ...doc.pages.slice(index + 1)];
+   352→   352→      commitNewDoc({ ...doc, pages }, { activePage: index + 1, selection: [] });
+   353→   353→    },
+   354→   354→
+   355→   355→    deletePage: (index) => {
+   356→   356→      const { doc, activePage } = get();
+   357→   357→      if (!doc || doc.pages.length <= 1 || !doc.pages[index]) return;
+   358→   358→      if (!ledger()) return;
+   359→   359→      const pages = doc.pages.filter((_, i) => i !== index);
+   360→   360→      const next = Math.max(0, Math.min(activePage > index ? activePage - 1 : activePage, pages.length - 1));
+   361→   361→      commitNewDoc({ ...doc, pages }, { activePage: next, selection: [] });
+   362→   362→    },
+   363→   363→
+   364→   364→    renamePage: (index, name) => {
+   365→   365→      const { doc } = get();
+   366→   366→      if (!doc || !doc.pages[index]) return;
+   367→   367→      const trimmed = name.trim();
+   368→   368→      if (!trimmed || trimmed === doc.pages[index].name) return;
+   369→   369→      if (!ledger()) return;
+   370→   370→      const pages = doc.pages.map((p, i) => (i === index ? { ...p, name: trimmed } : p));
+   371→   371→      commitNewDoc({ ...doc, pages });
+   372→   372→    },
+   373→   373→
+   374→   374→    setActivePage: (index) => {
+   375→   375→      const { doc } = get();
+   376→   376→      if (!doc || index < 0 || index >= doc.pages.length) return;
+   377→   377→      if (index === get().activePage) return;
+   378→   378→      set({ activePage: index, selection: [], editingTextId: null });
+   379→   379→    },
+   380→   380→
+   381→   381→    /* ---- selection ---- */
+   382→   382→
+   383→   383→    select: (ids) => {
+   384→   384→      const { doc, activePage } = get();
+   385→   385→      const expanded = expandToGroups(nodesOf(doc, activePage), ids);
+   386→   386→      if (
+   387→   387→        expanded.length === get().selection.length &&
+   388→   388→        expanded.every((id, i) => get().selection[i] === id)
+   389→   389→      ) {
+   390→   390→        return;
+   391→   391→      }
+   392→   392→      set({ selection: expanded, editingTextId: null });
+   393→   393→    },
+   394→   394→
+   395→   395→    toggleSelect: (id) => {
+   396→   396→      const { doc, activePage, selection } = get();
+   397→   397→      const nodes = nodesOf(doc, activePage);
+   398→   398→      const expanded = expandToGroups(nodes, [id]);
+   399→   399→      const isSelected = expanded.every((nid) => selection.includes(nid));
+   400→   400→      let next: string[];
+   401→   401→      if (isSelected) {
+   402→   402→        next = selection.filter((nid) => !expanded.includes(nid));
+   403→   403→      } else {
+   404→   404→        next = expandToGroups(nodes, [...selection, ...expanded]);
+   405→   405→      }
+   406→   406→      set({ selection: next, editingTextId: null });
+   407→   407→    },
+   408→   408→
+   409→   409→    selectAll: () => {
+   410→   410→      const { doc, activePage } = get();
+   411→   411→      const visible = nodesOf(doc, activePage).filter((n) => !n.hidden);
+   412→   412→      set({ selection: visible.map((n) => n.id), editingTextId: null });
+   413→   413→    },
+   414→   414→
+   415→   415→    clearSelection: () => set({ selection: [], editingTextId: null }),
+   416→   416→
+   417→   417→    selectDeep: (id) => {
+   418→   418→      // Double-click enters a group — the single element is selected alone.
+   419→   419→      set({ selection: [id] });
+   420→   420→    },
+   421→   421→
+   422→   422→    /* ---- elements ---- */
+   423→   423→
+   424→   424→    addElementAt: (kind, variant, at) => {
+   425→   425→      const { doc, activePage, canvas } = get();
+   426→   426→      if (!doc) return null;
+   427→   427→      const editor = useEditorStore.getState();
+   428→   428→      const dataset =
+   429→   429→        editor.datasets.find((d) => d.id === editor.activeDatasetId) ?? editor.datasets[0] ?? null;
+   430→   430→      const node = createElement(kind, { dataset, at, pageSize: canvas }, variant);
+   431→   431→      if (!ledger()) return null;
+   432→   432→      const nodes = [...nodesOf(doc, activePage), node];
+   433→   433→      const next = mapPage(doc, activePage, () => nodes);
+   434→   434→      commitNewDoc(next, { selection: [node.id] });
+   435→   435→      return node;
+   436→   436→    },
+   437→   437→
+   438→   438→    updateNode: (id, patch) => {
+   439→   439→      const { doc, activePage } = get();
+   440→   440→      if (!doc) return;
+   441→   441→      if (!ledger()) return;
+   442→   442→      const nodes = nodesOf(doc, activePage).map((n) => (n.id === id ? { ...n, ...patch } : n));
+   443→   443→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   444→   444→    },
+   445→   445→
+   446→   446→    updateNodes: (ids, patch) => {
+   447→   447→      const { doc, activePage } = get();
+   448→   448→      if (!doc || ids.length === 0) return;
+   449→   449→      if (!ledger()) return;
+   450→   450→      const wanted = new Set(ids);
+   451→   451→      const nodes = nodesOf(doc, activePage).map((n) => (wanted.has(n.id) ? { ...n, ...patch } : n));
+   452→   452→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   453→   453→    },
+   454→   454→
+   455→   455→    patchStyles: (ids, patch) => {
+   456→   456→      const { doc, activePage } = get();
+   457→   457→      if (!doc || ids.length === 0) return;
+   458→   458→      if (!ledger()) return;
+   459→   459→      const wanted = new Set(ids);
+   460→   460→      const nodes = nodesOf(doc, activePage).map((n) =>
+   461→   461→        wanted.has(n.id)
+   462→   462→          ? { ...n, style: { ...DEFAULT_STYLE, ...n.style, ...patch } }
+   463→   463→          : n,
+   464→   464→      );
+   465→   465→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   466→   466→    },
+   467→   467→
+   468→   468→    moveNodes: (patches) => {
+   469→   469→      const { doc, activePage } = get();
+   470→   470→      if (!doc || patches.length === 0) return;
+   471→   471→      if (!ledger()) return;
+   472→   472→      const byId = new Map(patches.map((p) => [p.id, p]));
+   473→   473→      const nodes = nodesOf(doc, activePage).map((n) => {
+   474→   474→        const p = byId.get(n.id);
+   475→   475→        if (!p) return n;
+   476→   476→        return { ...n, x: Math.round(p.x), y: Math.round(p.y) };
+   477→   477→      });
+   478→   478→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   479→   479→    },
+   480→   480→
+   481→   481→    geometryNodes: (patches) => {
+   482→   482→      const { doc, activePage } = get();
+   483→   483→      if (!doc || patches.length === 0) return;
+   484→   484→      if (!ledger()) return;
+   485→   485→      const byId = new Map(patches.map((p) => [p.id, p]));
+   486→   486→      const nodes = nodesOf(doc, activePage).map((n) => {
+   487→   487→        const p = byId.get(n.id);
+   488→   488→        if (!p) return n;
+   489→   489→        return {
+   490→   490→          ...n,
+   491→   491→          x: Math.round(p.x),
+   492→   492→          y: Math.round(p.y),
+   493→   493→          width: Math.round(p.width),
+   494→   494→          height: Math.round(p.height),
+   495→   495→        };
+   496→   496→      });
+   497→   497→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   498→   498→    },
+   499→   499→
+   500→   500→    deleteSelection: () => {
+   501→   501→      const { doc, activePage, selection } = get();
+   502→   502→      if (!doc || selection.length === 0) return;
+   503→   503→      const nodes = nodesOf(doc, activePage);
+   504→   504→      const locked = nodes.filter((n) => selection.includes(n.id) && n.locked);
+   505→   505→      if (locked.length === selection.length) return; // nothing deletable
+   506→   506→      if (!ledger()) return;
+   507→   507→      const nextNodes = nodes.filter((n) => !selection.includes(n.id) || n.locked);
+   508→   508→      commitNewDoc(mapPage(doc, activePage, () => nextNodes), { selection: [], editingTextId: null });
+   509→   509→    },
+   510→   510→
+   511→   511→    copySelection: () => {
+   512→   512→      const { doc, activePage, selection } = get();
+   513→   513→      if (selection.length === 0) return;
+   514→   514→      const nodes = nodesOf(doc, activePage).filter((n) => selection.includes(n.id));
+   515→   515→      set({ clipboard: structuredClone(nodes) });
+   516→   516→    },
+   517→   517→
+   518→   518→    cutSelection: () => {
+   519→   519→      get().copySelection();
+   520→   520→      get().deleteSelection();
+   521→   521→    },
+   522→   522→
+   523→   523→    paste: () => {
+   524→   524→      const { doc, activePage, clipboard } = get();
+   525→   525→      if (!doc || !clipboard || clipboard.length === 0) return;
+   526→   526→      if (!ledger()) return;
+   527→   527→      const groupIdMap = new Map<string, string>();
+   528→   528→      const pasted = reId(clipboard, groupIdMap).map((n) => ({
+   529→   529→        ...n,
+   530→   530→        x: n.x + 32,
+   531→   531→        y: n.y + 32,
+   532→   532→      }));
+   533→   533→      const nodes = [...nodesOf(doc, activePage), ...pasted];
+   534→   534→      commitNewDoc(mapPage(doc, activePage, () => nodes), {
+   535→   535→        selection: pasted.map((n) => n.id),
+   536→   536→      });
+   537→   537→    },
+   538→   538→
+   539→   539→    duplicateSelection: () => {
+   540→   540→      const { selection } = get();
+   541→   541→      if (selection.length === 0) return;
+   542→   542→      get().copySelection();
+   543→   543→      get().paste();
+   544→   544→    },
+   545→   545→
+   546→   546→    groupSelection: () => {
+   547→   547→      const { doc, activePage, selection } = get();
+   548→   548→      if (!doc || selection.length < 2) return;
+   549→   549→      const nodes = nodesOf(doc, activePage);
+   550→   550→      const members = nodes.filter((n) => selection.includes(n.id) && !n.locked);
+   551→   551→      if (members.length < 2) return;
+   552→   552→      if (!ledger()) return;
+   553→   553→      const groupId = newElementId();
+   554→   554→      const nextNodes = nodes.map((n) => (selection.includes(n.id) ? { ...n, groupId } : n));
+   555→   555→      commitNewDoc(mapPage(doc, activePage, () => nextNodes), { selection: [...selection] });
+   556→   556→    },
+   557→   557→
+   558→   558→    ungroupSelection: () => {
+   559→   559→      const { doc, activePage, selection } = get();
+   560→   560→      if (!doc || selection.length === 0) return;
+   561→   561→      const nodes = nodesOf(doc, activePage);
+   562→   562→      const hasGroups = nodes.some((n) => selection.includes(n.id) && n.groupId);
+   563→   563→      if (!hasGroups) return;
+   564→   564→      if (!ledger()) return;
+   565→   565→      const nextNodes = nodes.map((n) =>
+   566→   566→        selection.includes(n.id) && n.groupId ? { ...n, groupId: null } : n,
+   567→   567→      );
+   568→   568→      commitNewDoc(mapPage(doc, activePage, () => nextNodes));
+   569→   569→    },
+   570→   570→
+   571→   571→    reorderSelection: (dir) => {
+   572→   572→      const { doc, activePage, selection } = get();
+   573→   573→      if (!doc || selection.length === 0) return;
+   574→   574→      const nodes = nodesOf(doc, activePage);
+   575→   575→      if (nodes.length <= 1) return;
+   576→   576→      if (!ledger()) return;
+   577→   577→
+   578→   578→      // Units: groups act as one; lone elements act as one.
+   579→   579→      const units: CanvasNode[][] = [];
+   580→   580→      const byGroup = new Map<string, CanvasNode[]>();
+   581→   581→      for (const n of nodes) {
+   582→   582→        if (n.groupId) {
+   583→   583→          const g = byGroup.get(n.groupId) ?? [];
+   584→   584→          g.push(n);
+   585→   585→          byGroup.set(n.groupId, g);
+   586→   586→        }
+   587→   587→      }
+   588→   588→      const emittedGroups = new Set<string>();
+   589→   589→      for (const n of nodes) {
+   590→   590→        if (n.groupId) {
+   591→   591→          if (emittedGroups.has(n.groupId)) continue;
+   592→   592→          emittedGroups.add(n.groupId);
+   593→   593→          units.push(byGroup.get(n.groupId) ?? [n]);
+   594→   594→        } else {
+   595→   595→          units.push([n]);
+   596→   596→        }
+   597→   597→      }
+   598→   598→      const selectedUnits = units
+   599→   599→        .map((unit, i) => ({ unit, i }))
+   600→   600→        .filter(({ unit }) => unit.some((n) => selection.includes(n.id)));
+   601→   601→
+   602→   602→      let order = units.slice();
+   603→   603→      if (dir === "front") {
+   604→   604→        const rest = order.filter((_, i) => !selectedUnits.some((s) => s.i === i));
+   605→   605→        const moved = selectedUnits.map((s) => s.unit);
+   606→   606→        order = [...rest, ...moved];
+   607→   607→      } else if (dir === "back") {
+   608→   608→        const rest = order.filter((_, i) => !selectedUnits.some((s) => s.i === i));
+   609→   609→        const moved = selectedUnits.map((s) => s.unit);
+   610→   610→        order = [...moved, ...rest];
+   611→   611→      } else {
+   612→   612→        // one step, unit by unit, first-selected-first-moved
+   613→   613→        const delta = dir === "forward" ? 1 : -1;
+   614→   614→        const indices = selectedUnits.map((s) => s.i);
+   615→   615→        if (dir === "forward") indices.reverse();
+   616→   616→        for (const i of indices) {
+   617→   617→          const j = i + delta;
+   618→   618→          if (j < 0 || j >= order.length) continue;
+   619→   619→          const moving = order[i];
+   620→   620→          order[i] = order[j];
+   621→   621→          order[j] = moving;
+   622→   622→        }
+   623→   623→      }
+   624→   624→
+   625→   625→      commitNewDoc(mapPage(doc, activePage, () => order.flat()));
+   626→   626→    },
+   627→   627→
+   628→   628→    moveLayerUnit: (dragId, targetId, position) => {
+   629→   629→      const { doc, activePage } = get();
+   630→   630→      if (!doc) return;
+   631→   631→      const nodes = nodesOf(doc, activePage);
+   632→   632→      if (nodes.length < 2) return;
+   633→   633→      const dragNode = nodes.find((n) => n.id === dragId);
+   634→   634→      const targetNode = nodes.find((n) => n.id === targetId);
+   635→   635→      if (!dragNode || !targetNode || dragId === targetId) return;
+   636→   636→      if (dragNode.groupId && dragNode.groupId === targetNode.groupId) return; // same group
+   637→   637→
+   638→   638→      // Units again — groups move as blocks.
+   639→   639→      const unitOf = (id: string): string => {
+   640→   640→        const n = nodes.find((m) => m.id === id);
+   641→   641→        return n?.groupId ?? `solo-${id}`;
+   642→   642→      };
+   643→   643→      const unitOrder: string[] = [];
+   644→   644→      const unitMembers = new Map<string, CanvasNode[]>();
+   645→   645→      for (const n of nodes) {
+   646→   646→        const unit = unitOf(n.id);
+   647→   647→        if (!unitMembers.has(unit)) {
+   648→   648→          unitMembers.set(unit, []);
+   649→   649→          unitOrder.push(unit);
+   650→   650→        }
+   651→   651→        unitMembers.get(unit)!.push(n);
+   652→   652→      }
+   653→   653→      const dragUnit = unitOf(dragId);
+   654→   654→      const targetUnit = unitOf(targetId);
+   655→   655→      const members = unitMembers.get(dragUnit)!;
+   656→   656→      const without = unitOrder.filter((u) => u !== dragUnit);
+   657→   657→      const at = without.indexOf(targetUnit);
+   658→   658→      if (at < 0) return;
+   659→   659→      const insertAt = position === "before" ? at : at + 1;
+   660→   660→      const nextOrder = [...without.slice(0, insertAt), dragUnit, ...without.slice(insertAt)];
+   661→   661→      const nextNodes = nextOrder.flatMap((u) => unitMembers.get(u)!);
+   662→   662→      if (nextNodes.every((n, i) => nodes[i]?.id === n.id)) return;
+   663→   663→      if (!ledger()) return;
+   664→   664→      commitNewDoc(mapPage(doc, activePage, () => nextNodes));
+   665→   665→    },
+   666→   666→
+   667→   667→    alignSelection: (axis) => {
+   668→   668→      const { doc, activePage, selection } = get();
+   669→   669→      if (!doc || selection.length < 2) return;
+   670→   670→      const nodes = nodesOf(doc, activePage);
+   671→   671→      const members = nodes.filter((n) => selection.includes(n.id));
+   672→   672→      const patches = alignNodes(members, axis);
+   673→   673→      if (patches.length === 0) return;
+   674→   674→      if (!ledger()) return;
+   675→   675→      const byId = new Map(patches.map((p) => [p.id, p]));
+   676→   676→      const nextNodes = nodes.map((n) => {
+   677→   677→        const p = byId.get(n.id);
+   678→   678→        return p ? { ...n, x: p.x, y: p.y } : n;
+   679→   679→      });
+   680→   680→      commitNewDoc(mapPage(doc, activePage, () => nextNodes));
+   681→   681→    },
+   682→   682→
+   683→   683→    renameNode: (id, name) => {
+   684→   684→      const { doc, activePage } = get();
+   685→   685→      if (!doc) return;
+   686→   686→      const trimmed = name.trim();
+   687→   687→      const node = nodesOf(doc, activePage).find((n) => n.id === id);
+   688→   688→      if (!node) return;
+   689→   689→      const current = node.name ?? node.title ?? "";
+   690→   690→      if (!trimmed || trimmed === current) return;
+   691→   691→      if (!ledger()) return;
+   692→   692→      const nodes = nodesOf(doc, activePage).map((n) => (n.id === id ? { ...n, name: trimmed } : n));
+   693→   693→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   694→   694→    },
+   695→   695→
+   696→   696→    toggleNodeLock: (id) => {
+   697→   697→      const { doc, activePage } = get();
+   698→   698→      if (!doc) return;
+   699→   699→      if (!ledger()) return;
+   700→   700→      const nodes = nodesOf(doc, activePage).map((n) => (n.id === id ? { ...n, locked: !n.locked } : n));
+   701→   701→      commitNewDoc(mapPage(doc, activePage, () => nodes));
+   702→   702→    },
+   703→   703→
+   704→   704→    toggleNodeHidden: (id) => {
+   705→   705→      const { doc, activePage } = get();
+   706→   706→      if (!doc) return;
+   707→   707→      if (!ledger()) return;
+   708→   708→      const nodes = nodesOf(doc, activePage).map((n) => (n.id === id ? { ...n, hidden: !n.hidden } : n));
+   709→   709→      commitNewDoc(mapPage(doc, activePage, () => nodes), {
+   710→   710→        selection: get().selection.filter((sid) => sid !== id || !nodes.find((n) => n.id === id)?.hidden),
+   711→   711→      });
+   712→   712→    },
+   713→   713→
+   714→   714→    /* ---- document ---- */
+   715→   715→
+   716→   716→    setCanvas: (patch) => {
+   717→   717→      const { doc, canvas } = get();
+   718→   718→      if (!doc) return;
+   719→   719→      if (!ledger()) return;
+   720→   720→      const next = { ...canvas, ...patch };
+   721→   721→      set({ canvas: next });
+   722→   722→      schedulePersist();
+   723→   723→    },
+   724→   724→
+   725→   725→    setDocMeta: (patch) => {
+   726→   726→      const { doc } = get();
+   727→   727→      if (!doc) return;
+   728→   728→      if (!ledger()) return;
+   729→   729→      commitNewDoc({ ...doc, ...patch });
+   730→   730→    },
+   731→   731→
+   732→   732→    /* ---- viewport / modes ---- */
+   733→   733→
+   734→   734→    setZoom: (zoom) => {
+   735→   735→      const z = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoom));
+   736→   736→      if (z === get().zoom) return;
+   737→   737→      set({ zoom: z });
+   738→   738→    },
+   739→   739→
+   740→   740→    zoomBy: (factor) => get().setZoom(get().zoom * factor),
+   741→   741→
+   742→   742→    setPan: (x, y) => set({ pan: { x, y } }),
+   743→   743→
+   744→   744→    resetViewport: () => set({ zoom: 1, pan: { x: 0, y: 0 } }),
+   745→   745→
+   746→   746→    setPreview: (v) => set({ preview: v, editingTextId: null }),
+   747→   747→
+   748→   748→    setSnapToGrid: (v) => set({ snapToGrid: v }),
+   749→   749→
+
+[showing lines 50-749 of 816; use offset=750 with limit to continue reading]

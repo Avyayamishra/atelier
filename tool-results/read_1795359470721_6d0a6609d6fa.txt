@@ -1,0 +1,1108 @@
+     1→"use client";
+     2→
+     3→import { useMemo } from "react";
+     4→import { Info, TrendingDown, TrendingUp } from "lucide-react";
+     5→
+     6→import { EChart, type EChartHandlers } from "@/components/workspace/echart";
+     7→import { KPI_ICONS } from "./kpi-icons";
+     8→import { FilterCard, type FilterControlView } from "./filter-controls";
+     9→import { DrillThroughButton } from "./drill-through";
+    10→import { buildChartOption } from "@/engines/viz";
+    11→import {
+    12→  chartBindingComplete,
+    13→  computeChartSpec,
+    14→  computeDateBounds,
+    15→  computeFilterBounds,
+    16→  computeFilterValues,
+    17→  computeMetric,
+    18→  computeTableSpec,
+    19→  grainLabel,
+    20→  type RowFilter,
+    21→  type MetricView,
+    22→} from "@/engines/viz/compute";
+    23→import {
+    24→  bucketRange,
+    25→  finerGrain,
+    26→  type DrillCrumb,
+    27→} from "@/engines/viz/filters";
+    28→import { resolveDataset } from "@/engines/data";
+    29→import { useShiftHeld } from "@/hooks/use-shift-held";
+    30→import type {
+    31→  ChartBinding,
+    32→  ConditionalRule,
+    33→  ElementStyle,
+    34→  MetricBinding,
+    35→  TableBinding,
+    36→  TextStyle,
+    37→  CanvasNode,
+    38→} from "@/engines/editor/types";
+    39→import { DEFAULT_STYLE } from "@/engines/editor/types";
+    40→import { frameCss, resolveColor } from "./frame";
+    41→import type {
+    42→  ChartNodeSpec,
+    43→  ChartSpec,
+    44→  DividerNodeSpec,
+    45→  ImageNodeSpec,
+    46→  InsightNodeSpec,
+    47→  MetricNodeSpec,
+    48→  ShapeNodeSpec,
+    49→  TableNodeSpec,
+    50→  TextNodeSpec,
+    51→} from "@/engines/viz/types";
+    52→import type { DatasetRecord } from "@/lib/projects/types";
+    53→import { formatByPresentation } from "@/lib/format";
+    54→import { useDesignStore } from "@/stores/use-design-store";
+    55→import type { PaperPalette } from "@/components/workspace/paper";
+    56→import { fontStackOf } from "@/engines/theme/resolve";
+    57→import type { ResolvedTheme } from "@/engines/theme/types";
+    58→
+    59→// The frame dress lives in ./frame now; re-exported so the older
+    60→// imports (properties/common) keep working untouched.
+    61→export { frameCss, resolveColor };
+    62→
+    63→/* For the type-only consumers of this module. */
+    64→export type { FilterBinding } from "@/engines/editor/types";
+    65→
+    66→const CHART_EYEBROW: Record<string, string> = {
+    67→  bar: "Comparison",
+    68→  line: "Trend",
+    69→  area: "Trend",
+    70→  pie: "Composition",
+    71→  donut: "Composition",
+    72→  hbar: "Ranking",
+    73→  scatter: "Correlation",
+    74→  heatmap: "Density",
+    75→  treemap: "Composition",
+    76→};
+    77→
+    78→/** The quiet "why" affordance every element carries. */
+    79→function WhyMark({ node, paper }: { node: CanvasNode; paper: PaperPalette }) {
+    80→  if (!node.rationale) return null;
+    81→  return (
+    82→    <span className="group/why relative inline-flex" title="Why this element exists">
+    83→      <Info
+    84→        className="size-3 cursor-help"
+    85→        style={{ color: paper.sub, opacity: 0.55 }}
+    86→        aria-hidden
+    87→      />
+    88→      <span
+    89→        role="tooltip"
+    90→        className="pointer-events-none absolute right-0 top-4 z-30 w-64 rounded-md border p-3 text-left opacity-0 shadow-card transition-opacity duration-200 group-hover/why:opacity-100"
+    91→        style={{
+    92→          backgroundColor: paper.dark ? "#1b1e1b" : "#fffdf6",
+    93→          borderColor: paper.cardBorder,
+    94→          color: paper.ink,
+    95→        }}
+    96→      >
+    97→        <span
+    98→          className="block text-[9px] font-medium uppercase tracking-[0.18em]"
+    99→          style={{ color: paper.goldText }}
+   100→        >
+   101→          Why this is here
+   102→        </span>
+   103→        <span className="mt-1 block text-[10.5px] leading-relaxed">{node.rationale}</span>
+   104→        {node.question ? (
+   105→          <span
+   106→            className="mt-1.5 block border-t pt-1.5 text-[10.5px] italic leading-relaxed"
+   107→            style={{ borderColor: paper.rowRule, color: paper.sub }}
+   108→          >
+   109→            Answers: “{node.question}”
+   110→          </span>
+   111→        ) : null}
+   112→      </span>
+   113→    </span>
+   114→  );
+   115→}
+   116→
+   117→function NodeHeader({
+   118→  node,
+   119→  eyebrow,
+   120→  paper,
+   121→  theme,
+   122→  right,
+   123→}: {
+   124→  node: CanvasNode;
+   125→  eyebrow: string;
+   126→  paper: PaperPalette;
+   127→  theme?: ResolvedTheme | null;
+   128→  right?: React.ReactNode;
+   129→}) {
+   130→  return (
+   131→    <header className="flex shrink-0 items-start justify-between gap-2 px-3.5 pb-1 pt-2.5">
+   132→      <div className="min-w-0">
+   133→        <p
+   134→          className="text-[8.5px] font-semibold uppercase tracking-[0.2em]"
+   135→          style={{ color: paper.goldText }}
+   136→        >
+   137→          {eyebrow}
+   138→        </p>
+   139→        <h4
+   140→          className="mt-1 truncate font-display text-[13.5px] font-semibold leading-tight"
+   141→          style={{ color: paper.ink, fontFamily: theme?.displayStack }}
+   142→          title={node.title}
+   143→        >
+   144→          {node.title}
+   145→        </h4>
+   146→        {node.question ? (
+   147→          <p
+   148→            className="mt-0.5 truncate text-[10.5px] italic leading-snug"
+   149→            style={{ color: paper.sub }}
+   150→            title={node.question}
+   151→          >
+   152→            “{node.question}”
+   153→          </p>
+   154→        ) : null}
+   155→      </div>
+   156→      <span className="mt-0.5 shrink-0">
+   157→        {right}
+   158→        <WhyMark node={node} paper={paper} />
+   159→      </span>
+   160→    </header>
+   161→  );
+   162→}
+   163→
+   164→/* ------------------------------------------------------------------ *
+   165→ * The live-data hook — bindings → deterministic specs
+   166→ * ------------------------------------------------------------------ */
+   167→
+   168→export interface BoundView {
+   169→  metric?: MetricView;
+   170→  chart?: ChartSpec;
+   171→  table?: TableNodeSpec;
+   172→  /** distinct values for a filter control (cascaded by the other filters) */
+   173→  filterValues?: string[];
+   174→  /** numeric span for a range control */
+   175→  filterBounds?: { min: number; max: number } | null;
+   176→  /** date span for a date-range control */
+   177→  dateBounds?: { min: string; max: string } | null;
+   178→
+   179→  /* ---- phase 7 ---- */
+   180→  /** cross-filtered values on this chart's own fields — highlighted, not applied */
+   181→  highlight?: string[];
+   182→  /** the filters this element was actually computed with (drill-through reads them) */
+   183→  appliedFilters?: RowFilter[];
+   184→  /** the binding the chart computed with (the drill's grain override folded in) */
+   185→  effectiveBinding?: ChartBinding;
+   186→  /** true when the chart's dimension is a date column (clicks drill) */
+   187→  temporal?: boolean;
+   188→}
+   189→
+   190→/** True when the column reads as a date — the same test the compute engine applies. */
+   191→function temporalDimensionOf(ds: DatasetRecord, dimension: string | null | undefined): boolean {
+   192→  if (!dimension) return false;
+   193→  const resolved = resolveDataset(ds);
+   194→  const index = resolved.columns.findIndex((c) => c.name === dimension);
+   195→  if (index < 0) return false;
+   196→  if (resolved.columns[index].type === "date") return true;
+   197→  const first = resolved.rows[0]?.[index];
+   198→  return first !== null && first !== undefined && /^\d{4}/.test(String(first));
+   199→}
+   200→
+   201→export function useBoundView(
+   202→  node: CanvasNode,
+   203→  datasets: DatasetRecord[],
+   204→  filters: RowFilter[],
+   205→  drillPath: DrillCrumb[],
+   206→): BoundView | null {
+   207→  return useMemo(() => {
+   208→    const b = node.binding;
+   209→    if (!b || typeof b !== "object") return null;
+   210→    const ds = datasets.find((d) => d.id === (b as { datasetId: string }).datasetId);
+   211→    if (!ds) return null;
+   212→
+   213→    if (node.kind === "metric" && "mode" in b) {
+   214→      return {
+   215→        metric: computeMetric(ds, b as MetricBinding, filters),
+   216→        appliedFilters: filters,
+   217→      };
+   218→    }
+   219→
+   220→    if (node.kind === "chart" && "chartKind" in b && chartBindingComplete(b as ChartBinding)) {
+   221→      const binding = b as ChartBinding;
+   222→
+   223→      /*
+   224→       * Cross-filter exemption: a cross filter over this chart's own
+   225→       * encoding fields (its dimension or colour split) does not filter
+   226→       * the chart — the chart keeps every value and highlights the
+   227→       * selection instead. Everything else (controls, other fields'
+   228→       * cross filters) applies. `ignoreFilters` opts out of the lot.
+   229→       */
+   230→      const selfFields = new Set(
+   231→        [binding.dimension, binding.colorBy].filter((f): f is string => Boolean(f)),
+   232→      );
+   233→      const applied: RowFilter[] = [];
+   234→      const highlight: string[] = [];
+   235→      if (!binding.ignoreFilters) {
+   236→        for (const f of filters) {
+   237→          if (f.origin === "cross" && selfFields.has(f.field)) {
+   238→            if (f.values) highlight.push(...f.values);
+   239→            continue;
+   240→          }
+   241→          applied.push(f);
+   242→        }
+   243→      }
+   244→
+   245→      // The drill window over the chart's own temporal dimension.
+   246→      const last = drillPath[drillPath.length - 1];
+   247→      if (last && binding.dimension) {
+   248→        applied.push({
+   249→          field: binding.dimension,
+   250→          from: last.from,
+   251→          to: last.to,
+   252→          origin: "drill",
+   253→        });
+   254→      }
+   255→
+   256→      // The chart-local filter, authored in Properties.
+   257→      if (binding.localFilter && binding.localFilter.values.length > 0 && binding.localFilter.field) {
+   258→        applied.push({
+   259→          field: binding.localFilter.field,
+   260→          values: binding.localFilter.values,
+   261→          origin: "control",
+   262→        });
+   263→      }
+   264→
+   265→      const effectiveBinding: ChartBinding =
+   266→        last && binding.dimension ? { ...binding, dateGrain: last.grain } : binding;
+   267→
+   268→      return {
+   269→        chart: computeChartSpec(ds, effectiveBinding, applied),
+   270→        highlight: highlight.length > 0 ? highlight : undefined,
+   271→        appliedFilters: applied,
+   272→        effectiveBinding,
+   273→        temporal: temporalDimensionOf(ds, binding.dimension),
+   274→      };
+   275→    }
+   276→
+   277→    if (node.kind === "table" && "dimension" in b && "measures" in b) {
+   278→      return {
+   279→        table: computeTableSpec(ds, b as TableBinding, filters),
+   280→        appliedFilters: filters,
+   281→      };
+   282→    }
+   283→
+   284→    if (node.kind === "filter" && "field" in b) {
+   285→      const fb = b as import("@/engines/editor/types").FilterBinding;
+   286→      const spec = node.spec as import("@/engines/viz/types").FilterNodeSpec;
+   287→      const style = spec?.style ?? "pills";
+   288→      if (style === "daterange") {
+   289→        return { dateBounds: computeDateBounds(ds, fb, filters), appliedFilters: filters };
+   290→      }
+   291→      if (style === "range") {
+   292→        return { filterBounds: computeFilterBounds(ds, fb, filters), appliedFilters: filters };
+   293→      }
+   294→      return { filterValues: computeFilterValues(ds, fb, filters), appliedFilters: filters };
+   295→    }
+   296→
+   297→    return null;
+   298→    // `node.binding` is reference-stable across geometry edits; `node.spec`
+   299→    // carries the control style; the drill path and the filters change the
+   300→    // chart's window, so they belong in the key.
+   301→  }, [node.kind, node.binding, node.spec, datasets, filters, drillPath]);
+   302→}
+   303→
+   304→/* ------------------------------------------------------------------ *
+   305→ * KPI card
+   306→ * ------------------------------------------------------------------ */
+   307→
+   308→function conditionalColor(
+   309→  value: number | null,
+   310→  rules: ConditionalRule[] | undefined,
+   311→): string | null {
+   312→  if (!rules || value === null || !Number.isFinite(value)) return null;
+   313→  for (const rule of rules) {
+   314→    if (rule.direction === "above" && value > rule.threshold) return rule.color;
+   315→    if (rule.direction === "below" && value < rule.threshold) return rule.color;
+   316→  }
+   317→  return null;
+   318→}
+   319→
+   320→function formatKpiValue(
+   321→  value: number,
+   322→  presentation?: MetricNodeSpec["presentation"],
+   323→  currencySymbol?: string | null,
+   324→  config?: MetricNodeSpec["config"],
+   325→): string {
+   326→  const p =
+   327→    config?.presentation && config.presentation !== "auto" ? config.presentation : presentation;
+   328→  let body: string;
+   329→  if (config?.decimals !== null && config?.decimals !== undefined) {
+   330→    body = value.toLocaleString("en", {
+   331→      minimumFractionDigits: config.decimals,
+   332→      maximumFractionDigits: config.decimals,
+   333→    });
+   334→    if (p === "percent") body = `${body}%`;
+   335→    else if (p === "currency") body = `${currencySymbol ?? "$"}${body}`;
+   336→  } else {
+   337→    body = formatByPresentation(value, p, currencySymbol);
+   338→  }
+   339→  return `${config?.prefix ?? ""}${body}${config?.suffix ?? ""}`;
+   340→}
+   341→
+   342→function Sparkline({
+   343→  points,
+   344→  color,
+   345→  width,
+   346→}: {
+   347→  points: { label: string; value: number }[];
+   348→  color: string;
+   349→  width: number;
+   350→}) {
+   351→  if (points.length < 2) return null;
+   352→  const h = 20;
+   353→  const values = points.map((p) => p.value);
+   354→  const min = Math.min(...values);
+   355→  const max = Math.max(...values);
+   356→  const span = max - min || 1;
+   357→  const path = points
+   358→    .map((p, i) => {
+   359→      const x = (i / (points.length - 1)) * width;
+   360→      const y = h - ((p.value - min) / span) * (h - 2) - 1;
+   361→      return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+   362→    })
+   363→    .join(" ");
+   364→  return (
+   365→    <svg
+   366→      width={width}
+   367→      height={h}
+   368→      aria-hidden
+   369→      style={{ display: "block" }}
+   370→    >
+   371→      <path d={path} fill="none" stroke={color} strokeWidth={1.4} strokeLinecap="round" />
+   372→    </svg>
+   373→  );
+   374→}
+   375→
+   376→function MetricCard({
+   377→  node,
+   378→  paper,
+   379→  theme,
+   380→  view,
+   381→  editing,
+   382→}: {
+   383→  node: CanvasNode;
+   384→  paper: PaperPalette;
+   385→  theme?: ResolvedTheme | null;
+   386→  view: BoundView | null;
+   387→  editing: boolean;
+   388→}) {
+   389→  const spec = node.spec as MetricNodeSpec;
+   390→  const config = spec.config;
+   391→  const live = view?.metric;
+   392→  const value = live ? live.value : spec.value;
+   393→  const presentation = live?.presentation ?? spec.presentation;
+   394→  const currency = live?.currencySymbol ?? spec.currencySymbol;
+   395→  const formula = live?.formula ?? spec.formula;
+   396→  const caption = live?.caption ?? spec.caption;
+   397→  const padding = node.style?.padding ?? 16;
+   398→  const Icon = config?.icon ? KPI_ICONS[config.icon] : undefined;
+   399→
+   400→  const fontSize = Math.max(22, Math.min(46, node.width / 9));
+   401→  const highlight = conditionalColor(value, config?.conditional);
+   402→  const trend = config?.showTrend !== false && live?.trend ? live.trend : null;
+   403→  const comparison =
+   404→    config?.showComparison !== false && live?.comparison ? live.comparison : null;
+   405→  const positive = comparison ? comparison.pct >= 0 : true;
+   406→
+   407→  return (
+   408→    <article
+   409→      className="flex h-full w-full flex-col justify-center"
+   410→      style={{ ...frameCss(node.style, paper), padding }}
+   411→    >
+   412→      <div className="flex items-center justify-between gap-2">
+   413→        <p
+   414→          className="max-w-[85%] truncate text-[9.5px] font-medium uppercase tracking-[0.16em]"
+   415→          style={{ color: paper.sub }}
+   416→          contentEditable={editing}
+   417→          suppressContentEditableWarning
+   418→          onBlur={(e) => {
+   419→            const text = e.currentTarget.innerText.trim();
+   420→            if (text && text !== spec.label) {
+   421→              useDesignStore.getState().updateNode(node.id, {
+   422→                spec: { ...spec, label: text },
+   423→              });
+   424→            }
+   425→          }}
+   426→        >
+   427→          {spec.label}
+   428→        </p>
+   429→        {Icon ? (
+   430→          <Icon className="size-4 shrink-0" style={{ color: paper.goldRule }} aria-hidden />
+   431→        ) : null}
+   432→      </div>
+   433→      <div className="mt-1.5 flex items-end justify-between gap-3">
+   434→        <p
+   435→          className="font-display font-semibold leading-none tabular"
+   436→          style={{
+   437→            color: highlight ? resolveColor(highlight, paper.ink) : paper.ink,
+   438→            fontSize,
+   439→            fontFamily: theme?.displayStack,
+   440→          }}
+   441→        >
+   442→          {value === null || !Number.isFinite(value)
+   443→            ? "—"
+   444→            : formatKpiValue(value, presentation, currency, config)}
+   445→        </p>
+   446→        {trend ? <Sparkline points={trend} color={paper.goldRule} width={Math.min(72, node.width / 4)} /> : null}
+   447→      </div>
+   448→      {comparison ? (
+   449→        <p
+   450→          className="mt-1.5 inline-flex items-center gap-1 text-[10px] tabular"
+   451→          style={{
+   452→            color: positive
+   453→              ? (theme?.positive ?? "#2e5b43")
+   454→              : (theme?.negative ?? "#8f3a2d"),
+   455→          }}
+   456→        >
+   457→          {positive ? <TrendingUp className="size-3" /> : <TrendingDown className="size-3" />}
+   458→          {positive ? "+" : ""}
+   459→          {comparison.pct}% vs prior {comparison.grain === "day" ? "day" : comparison.grain === "week" ? "week" : comparison.grain === "quarter" ? "quarter" : comparison.grain === "year" ? "year" : "month"}
+   460→        </p>
+   461→      ) : formula ? (
+   462→        <p
+   463→          className="mt-1.5 truncate text-[10px] tabular"
+   464→          style={{ color: paper.sub }}
+   465→          title={formula}
+   466→        >
+   467→          {formula}
+   468→        </p>
+   469→      ) : null}
+   470→      {comparison ? null : caption ? (
+   471→        <p
+   472→          className="mt-1 truncate text-[10px] tabular"
+   473→          style={{ color: paper.sub }}
+   474→          title={caption}
+   475→        >
+   476→          {caption}
+   477→        </p>
+   478→      ) : null}
+   479→    </article>
+   480→  );
+   481→}
+   482→
+   483→/* ------------------------------------------------------------------ *
+   484→ * Chart card — now a live instrument: clicks cross-filter or drill,
+   485→ * the drill path shows as a breadcrumb, the selection highlights.
+   486→ * ------------------------------------------------------------------ */
+   487→
+   488→/** What ECharts hands a click handler, as far as we read it. */
+   489→interface ChartClickParams {
+   490→  dataIndex?: number;
+   491→  name?: string;
+   492→  seriesName?: string;
+   493→  value?: unknown;
+   494→}
+   495→
+   496→/** Map a click onto the value it selects, per chart kind. */
+   497→function clickedLabel(params: ChartClickParams, chart: ChartSpec): string | null {
+   498→  if (chart.kind === "heatmap") {
+   499→    const v = params.value as [number, number, number] | undefined;
+   500→    if (!Array.isArray(v)) return null;
+   501→    return chart.matrix?.rows[v[1]] ?? null;
+   502→  }
+   503→  const byIndex = params.dataIndex !== undefined ? chart.points[params.dataIndex]?.label : undefined;
+   504→  if (typeof byIndex === "string") return byIndex;
+   505→  return typeof params.name === "string" && params.name !== "" ? params.name : null;
+   506→}
+   507→
+   508→function ChartCard({
+   509→  node,
+   510→  paper,
+   511→  theme,
+   512→  view,
+   513→  mode,
+   514→  datasets,
+   515→  drillPath,
+   516→}: {
+   517→  node: CanvasNode;
+   518→  paper: PaperPalette;
+   519→  theme?: ResolvedTheme | null;
+   520→  view: BoundView | null;
+   521→  mode: "edit" | "preview";
+   522→  datasets: DatasetRecord[];
+   523→  drillPath: DrillCrumb[];
+   524→}) {
+   525→  const spec = node.spec as ChartNodeSpec;
+   526→  const chart: ChartSpec = view?.chart ?? spec.chart;
+   527→  const binding = (view?.effectiveBinding ?? node.binding) as ChartBinding | null;
+   528→  const temporal = view?.temporal ?? false;
+   529→  const drillTo = useDesignStore((s) => s.drillTo);
+   530→  const shift = useShiftHeld();
+   531→
+   532→  const clickHint = useMemo(() => {
+   533→    if (!binding || binding.ignoreFilters || !binding.dimension) return undefined;
+   534→    if (chart.kind === "scatter") return undefined;
+   535→    if (temporal) {
+   536→      const grain = binding.dateGrain ?? "month";
+   537→      return finerGrain(grain) ? "Click to drill · Shift-click to filter" : "Shift-click to filter";
+   538→    }
+   539→    return "Click to filter the board";
+   540→  }, [binding, temporal, chart.kind]);
+   541→
+   542→  const option = useMemo(
+   543→    () =>
+   544→      buildChartOption(chart, "light", {
+   545→        surface: "paper",
+   546→        paperDark: paper.dark,
+   547→        config: spec.config,
+   548→        theme,
+   549→        highlight: view?.highlight,
+   550→        clickHint,
+   551→      }),
+   552→    [chart, paper.dark, spec.config, theme, view?.highlight, clickHint],
+   553→  );
+   554→
+   555→  const onEvents: EChartHandlers | undefined = useMemo(() => {
+   556→    const dimension = binding?.dimension;
+   557→    if (!binding || !dimension || chart.kind === "scatter") return undefined;
+   558→    return {
+   559→      click: (params: unknown) => {
+   560→        const p = (Array.isArray(params) ? params[0] : params) as ChartClickParams;
+   561→        const label = clickedLabel(p, chart);
+   562→        if (!label) return;
+   563→        const store = useDesignStore.getState();
+   564→        if (temporal) {
+   565→          const range = bucketRange(label, binding.dateGrain ?? "month");
+   566→          if (!range) return;
+   567→          if (shift) {
+   568→            store.applyCrossRangeFilter(binding.datasetId, dimension, range.from, range.to);
+   569→            return;
+   570→          }
+   571→          const finer = finerGrain(binding.dateGrain ?? "month");
+   572→          if (finer) {
+   573→            store.drillDown(node.id, {
+   574→              label: grainLabel(label),
+   575→              from: range.from,
+   576→              to: range.to,
+   577→              grain: finer,
+   578→            });
+   579→          }
+   580→          return;
+   581→        }
+   582→        // A colour split answers with the series (the clicked mark), a plain
+   583→        // categorical chart with the axis value.
+   584→        if (binding.colorBy && p.seriesName && chart.series && chart.series.length > 1) {
+   585→          store.applyCrossFilter(binding.datasetId, binding.colorBy, p.seriesName);
+   586→        } else {
+   587→          store.applyCrossFilter(binding.datasetId, dimension, label);
+   588→        }
+   589→      },
+   590→    };
+   591→  }, [binding, chart, node.id, temporal, shift]);
+   592→
+   593→  const eyebrow = CHART_EYEBROW[chart.kind] ?? "Chart";
+   594→  const padding = node.style?.padding ?? 8;
+   595→  const empty =
+   596→    chart.points.length === 0 && (chart.xy?.length ?? 0) === 0 && !chart.matrix;
+   597→  const ds = datasets.find((d) => d.id === binding?.datasetId) ?? null;
+   598→
+   599→  return (
+   600→    <article
+   601→      className="flex h-full w-full flex-col overflow-hidden"
+   602→      style={frameCss(node.style, paper)}
+   603→    >
+   604→      <NodeHeader
+   605→        node={node}
+   606→        eyebrow={eyebrow}
+   607→        paper={paper}
+   608→        theme={theme}
+   609→        right={
+   610→          <DrillThroughButton
+   611→            ds={ds}
+   612→            filters={view?.appliedFilters ?? []}
+   613→            title={node.title ?? "chart"}
+   614→          />
+   615→        }
+   616→      />
+   617→      {drillPath.length > 0 ? (
+   618→        <div
+   619→          data-no-drag
+   620→          className="flex shrink-0 flex-wrap items-center gap-1 px-3.5 pb-1 text-[10px]"
+   621→          aria-label="Drill path"
+   622→        >
+   623→          <button
+   624→            type="button"
+   625→            onClick={() => drillTo(node.id, 0)}
+   626→            className="rounded px-1 py-[1px] transition-colors hover:bg-accent"
+   627→            style={{ color: paper.sub }}
+   628→          >
+   629→            All
+   630→          </button>
+   631→          {drillPath.map((crumb, i) => (
+   632→            <span key={i} className="flex items-center gap-1">
+   633→              <span aria-hidden style={{ color: paper.sub, opacity: 0.7 }}>
+   634→                ›
+   635→              </span>
+   636→              <button
+   637→                type="button"
+   638→                onClick={() => drillTo(node.id, i + 1)}
+   639→                className={i === drillPath.length - 1 ? "rounded px-1 py-[1px] tabular" : "rounded px-1 py-[1px] transition-colors hover:bg-accent"}
+   640→                style={
+   641→                  i === drillPath.length - 1
+   642→                    ? { color: paper.goldText, fontWeight: 600 }
+   643→                    : { color: paper.sub }
+   644→                }
+   645→              >
+   646→                {crumb.label}
+   647→              </button>
+   648→            </span>
+   649→          ))}
+   650→        </div>
+   651→      ) : null}
+   652→      <div
+   653→        data-no-drag
+   654→        className="relative min-h-0 flex-1 px-1.5 pb-1.5"
+   655→        style={{ padding: `0 ${padding}px ${Math.max(4, padding - 4)}px` }}
+   656→      >
+   657→        {empty && mode === "edit" ? (
+   658→          <div className="flex h-full items-center justify-center text-center">
+   659→            <p className="max-w-[220px] text-[11px] leading-relaxed" style={{ color: paper.sub }}>
+   660→              Select data in Properties to bring this chart to life.
+   661→            </p>
+   662→          </div>
+   663→        ) : (
+   664→          <EChart option={option} className="h-full w-full" onEvents={onEvents} />
+   665→        )}
+   666→      </div>
+   667→    </article>
+   668→  );
+   669→}
+   670→
+   671→/* ------------------------------------------------------------------ *
+   672→ * Table card
+   673→ * ------------------------------------------------------------------ */
+   674→
+   675→function TableCard({
+   676→  node,
+   677→  paper,
+   678→  theme,
+   679→  view,
+   680→}: {
+   681→  node: CanvasNode;
+   682→  paper: PaperPalette;
+   683→  theme?: ResolvedTheme | null;
+   684→  view: BoundView | null;
+   685→}) {
+   686→  const spec = (view?.table ?? node.spec) as TableNodeSpec;
+   687→  return (
+   688→    <article
+   689→      className="flex h-full w-full flex-col overflow-hidden"
+   690→      style={frameCss(node.style, paper)}
+   691→    >
+   692→      <NodeHeader node={node} eyebrow="Data table" paper={paper} theme={theme} />
+   693→      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-1.5">
+   694→        {spec.rows.length === 0 ? (
+   695→          <p className="px-2 py-6 text-center text-[11px]" style={{ color: paper.sub }}>
+   696→            Select data in Properties to fill this table.
+   697→          </p>
+   698→        ) : (
+   699→          <table className="w-full border-collapse">
+   700→            <thead>
+   701→              <tr>
+   702→                {spec.columns.map((col) => (
+   703→                  <th
+   704→                    key={col.name}
+   705→                    className="px-2 pb-1.5 pt-1 text-[8.5px] font-semibold uppercase tracking-[0.14em]"
+   706→                    style={{
+   707→                      color: paper.sub,
+   708→                      textAlign: col.align === "right" ? "right" : "left",
+   709→                      borderBottom: `1px solid ${paper.rowRule}`,
+   710→                    }}
+   711→                  >
+   712→                    {col.name}
+   713→                  </th>
+   714→                ))}
+   715→              </tr>
+   716→            </thead>
+   717→            <tbody>
+   718→              {spec.rows.map((row, r) => (
+   719→                <tr key={r}>
+   720→                  {row.map((cell, c) => {
+   721→                    const col = spec.columns[c];
+   722→                    const isNumber = typeof cell === "number";
+   723→                    const text =
+   724→                      cell === null || cell === undefined
+   725→                        ? "—"
+   726→                        : isNumber
+   727→                          ? formatByPresentation(cell as number, col?.presentation, col?.currencySymbol)
+   728→                          : String(cell);
+   729→                    const isShare = col?.name === "Share";
+   730→                    return (
+   731→                      <td
+   732→                        key={c}
+   733→                        className="max-w-0 truncate px-2 py-[5px] text-[10.5px] tabular"
+   734→                        style={{
+   735→                          color: isShare ? paper.goldText : paper.ink,
+   736→                          textAlign: col?.align === "right" ? "right" : "left",
+   737→                          opacity: isShare ? 1 : 0.92,
+   738→                          borderBottom:
+   739→                            r < spec.rows.length - 1 ? `1px solid ${paper.rowRule}` : undefined,
+   740→                        }}
+   741→                        title={text}
+   742→                      >
+   743→                        {text}
+   744→                      </td>
+   745→                    );
+   746→                  })}
+   747→                </tr>
+   748→              ))}
+   749→            </tbody>
+   750→          </table>
+   751→        )}
+   752→      </div>
+   753→    </article>
+   754→  );
+   755→}
+   756→
+   757→/* ------------------------------------------------------------------ *
+   758→ * Insight card
+   759→ * ------------------------------------------------------------------ */
+   760→
+   761→function InsightCard({
+   762→  node,
+   763→  paper,
+   764→  editing,
+   765→}: {
+   766→  node: CanvasNode;
+   767→  paper: PaperPalette;
+   768→  editing: boolean;
+   769→}) {
+   770→  const spec = node.spec as InsightNodeSpec;
+   771→  const ts: TextStyle = spec.style ?? {};
+   772→  const padding = node.style?.padding ?? 16;
+   773→  return (
+   774→    <article
+   775→      className="flex h-full w-full flex-col overflow-hidden"
+   776→      style={{
+   777→        ...frameCss(node.style, paper),
+   778→        borderLeft: `2px solid ${paper.goldRule}`,
+   779→        padding,
+   780→      }}
+   781→    >
+   782→      <div className="flex items-start justify-between gap-2">
+   783→        <p
+   784→          className="text-[9px] font-semibold uppercase tracking-[0.2em]"
+   785→          style={{ color: paper.goldText }}
+   786→          contentEditable={editing}
+   787→          suppressContentEditableWarning
+   788→          onBlur={(e) => {
+   789→            const text = e.currentTarget.innerText.trim();
+   790→            if (text && text !== spec.heading) {
+   791→              useDesignStore.getState().updateNode(node.id, {
+   792→                spec: { ...spec, heading: text },
+   793→              });
+   794→            }
+   795→          }}
+   796→        >
+   797→          {spec.heading}
+   798→        </p>
+   799→        <WhyMark node={node} paper={paper} />
+   800→      </div>
+   801→      <ul
+   802→        className={editing ? "mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto" : "mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto"}
+   803→        contentEditable={editing}
+   804→        suppressContentEditableWarning
+   805→        onBlur={(e) => {
+   806→          const lines = e.currentTarget.innerText
+   807→            .split("\n")
+   808→            .map((l) => l.trim())
+   809→            .filter((l) => l.length > 0);
+   810→          if (lines.length > 0 && lines.join("\n") !== spec.lines.join("\n")) {
+   811→            useDesignStore.getState().updateNode(node.id, {
+   812→              spec: { ...spec, lines },
+   813→            });
+   814→          }
+   815→        }}
+   816→      >
+   817→        {spec.lines.map((line, i) => (
+   818→          <li key={i} className="flex items-start gap-2.5">
+   819→            <span
+   820→              aria-hidden
+   821→              className="mt-[5.5px] size-1.5 shrink-0 rotate-45"
+   822→              style={{ backgroundColor: paper.goldRule, opacity: 0.85 }}
+   823→            />
+   824→            <span
+   825→              className="leading-relaxed"
+   826→              style={{
+   827→                color: resolveColor(ts.color ?? null, paper.ink),
+   828→                fontSize: ts.fontSize ?? 11.5,
+   829→                fontWeight: ts.fontWeight ?? 400,
+   830→                fontStyle: ts.italic ? "italic" : undefined,
+   831→              }}
+   832→            >
+   833→              {line}
+   834→            </span>
+   835→          </li>
+   836→        ))}
+   837→      </ul>
+   838→    </article>
+   839→  );
+   840→}
+   841→
+   842→/* ------------------------------------------------------------------ *
+   843→ * Text · title · subtitle
+   844→ * ------------------------------------------------------------------ */
+   845→
+   846→const TEXT_DEFAULTS: Record<string, { size: number; weight: number; muted: boolean; display: boolean }> = {
+   847→  title: { size: 30, weight: 600, muted: false, display: true },
+   848→  subtitle: { size: 13.5, weight: 400, muted: true, display: false },
+   849→  text: { size: 12.5, weight: 400, muted: false, display: false },
+   850→};
+   851→
+   852→/** The stack a text element's voice resolves to — the theme's when the board carries one. */
+   853→function textStackOf(
+   854→  choice: TextStyle["fontFamily"] | undefined,
+   855→  defaults: { display: boolean },
+   856→  theme: ResolvedTheme | null | undefined,
+   857→): string | undefined {
+   858→  const family = choice ?? (defaults.display ? "display" : "sans");
+   859→  if (!theme) return undefined; // no theme — the chrome classes dress the text
+   860→  if (family === "display") return theme.displayStack;
+   861→  if (family === "mono") return fontStackOf("mono");
+   862→  return theme.bodyStack;
+   863→}
+   864→
+   865→function TextCard({
+   866→  node,
+   867→  paper,
+   868→  theme,
+   869→  editing,
+   870→}: {
+   871→  node: CanvasNode;
+   872→  paper: PaperPalette;
+   873→  theme?: ResolvedTheme | null;
+   874→  editing: boolean;
+   875→}) {
+   876→  const spec = node.spec as TextNodeSpec;
+   877→  const defaults = TEXT_DEFAULTS[node.kind] ?? TEXT_DEFAULTS.text;
+   878→  const ts: TextStyle = spec.style ?? {};
+   879→  const align = ts.align ?? "left";
+   880→  const family = ts.fontFamily ?? (defaults.display ? "display" : "sans");
+   881→  return (
+   882→    <div
+   883→      className="flex h-full w-full items-start"
+   884→      style={{
+   885→        ...frameCss(node.style, paper),
+   886→        justifyContent:
+   887→          align === "center" ? "center" : align === "right" ? "flex-end" : "flex-start",
+   888→      }}
+   889→    >
+   890→      <p
+   891→        className={
+   892→          family === "display"
+   893→            ? "font-display"
+   894→            : family === "mono"
+   895→              ? "font-mono"
+   896→              : "font-sans"
+   897→        }
+   898→        style={{
+   899→          color: resolveColor(ts.color ?? null, defaults.muted ? paper.sub : paper.ink),
+   900→          fontSize: ts.fontSize ?? defaults.size,
+   901→          fontWeight: ts.fontWeight ?? defaults.weight,
+   902→          fontStyle: ts.italic ? "italic" : undefined,
+   903→          textTransform: ts.uppercase ? "uppercase" : undefined,
+   904→          letterSpacing: ts.letterSpacing ? `${ts.letterSpacing / 100}em` : undefined,
+   905→          textAlign: align,
+   906→          lineHeight: 1.35,
+   907→          width: "100%",
+   908→          fontFamily: textStackOf(ts.fontFamily, defaults, theme),
+   909→          outline: editing ? "1px dashed " + paper.goldRule : undefined,
+   910→          outlineOffset: 4,
+   911→        }}
+   912→        contentEditable={editing}
+   913→        suppressContentEditableWarning
+   914→        onBlur={(e) => {
+   915→          const text = e.currentTarget.innerText.replace(/\n+$/, "");
+   916→          if (text !== spec.text) {
+   917→            useDesignStore.getState().updateNode(node.id, {
+   918→              spec: { ...spec, text },
+   919→            });
+   920→          }
+   921→        }}
+   922→      >
+   923→        {spec.text}
+   924→      </p>
+   925→    </div>
+   926→  );
+   927→}
+   928→
+   929→/* ------------------------------------------------------------------ *
+   930→ * Image · shape · divider
+   931→ * ------------------------------------------------------------------ */
+   932→
+   933→function ImageCard({ node, paper }: { node: CanvasNode; paper: PaperPalette }) {
+   934→  const spec = node.spec as ImageNodeSpec;
+   935→  return (
+   936→    <div
+   937→      className="h-full w-full overflow-hidden"
+   938→      style={{ ...frameCss(node.style, paper), borderRadius: node.style?.radius ?? 6 }}
+   939→    >
+   940→      {spec.src ? (
+   941→        <img
+   942→          src={spec.src}
+   943→          alt={spec.alt || "Dashboard image"}
+   944→          className="h-full w-full"
+   945→          style={{
+   946→            objectFit: spec.fit === "fill" ? "fill" : spec.fit === "contain" ? "contain" : "cover",
+   947→          }}
+   948→          draggable={false}
+   949→        />
+   950→      ) : (
+   951→        <div
+   952→          className="flex h-full w-full flex-col items-center justify-center gap-2 text-center"
+   953→          style={{ color: paper.sub }}
+   954→        >
+   955→          <span
+   956→            aria-hidden
+   957→            className="flex size-10 items-center justify-center rounded-full border"
+   958→            style={{ borderColor: paper.cardBorder }}
+   959→          >
+   960→            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
+   961→              <rect x="3" y="3" width="18" height="18" rx="2" />
+   962→              <circle cx="8.5" cy="8.5" r="1.5" />
+   963→              <path d="m21 15-5-5L5 21" />
+   964→            </svg>
+   965→          </span>
+   966→          <p className="max-w-[80%] text-[10.5px] leading-relaxed">
+   967→            Link or upload an image in Properties.
+   968→          </p>
+   969→        </div>
+   970→      )}
+   971→    </div>
+   972→  );
+   973→}
+   974→
+   975→function ShapeCard({ node, paper }: { node: CanvasNode; paper: PaperPalette }) {
+   976→  const spec = node.spec as ShapeNodeSpec;
+   977→  if (spec.shape === "line") {
+   978→    const thickness = Math.max(1, spec.strokeWidth || 2);
+   979→    return (
+   980→      <div className="flex h-full w-full items-center justify-center" aria-hidden>
+   981→        <div
+   982→          style={{
+   983→            width: "100%",
+   984→            height: thickness,
+   985→            backgroundColor: resolveColor(spec.stroke ?? null, paper.goldRule),
+   986→            borderRadius: thickness,
+   987→          }}
+   988→        />
+   989→      </div>
+   990→    );
+   991→  }
+   992→  return (
+   993→    <div
+   994→      aria-hidden
+   995→      className="h-full w-full"
+   996→      style={{
+   997→        backgroundColor:
+   998→          spec.fill === null || spec.fill === "none"
+   999→            ? "transparent"
+  1000→            : resolveColor(spec.fill, paper.card),
+  1001→        border:
+  1002→          spec.stroke && spec.strokeWidth > 0
+  1003→            ? `${spec.strokeWidth}px solid ${resolveColor(spec.stroke, paper.ink)}`
+  1004→            : "none",
+  1005→        borderRadius: spec.shape === "ellipse" ? "50%" : (node.style?.radius ?? 6),
+  1006→      }}
+  1007→    />
+  1008→  );
+  1009→}
+  1010→
+  1011→function DividerCard({ node, paper }: { node: CanvasNode; paper: PaperPalette }) {
+  1012→  const spec = node.spec as DividerNodeSpec;
+  1013→  const thickness = Math.max(1, spec.thickness);
+  1014→  const color = resolveColor(spec.color ?? null, paper.goldRule);
+  1015→  return (
+  1016→    <div className="flex h-full w-full items-center" aria-hidden>
+  1017→      {spec.gradient ? (
+  1018→        <div
+  1019→          className="w-full"
+  1020→          style={{
+  1021→            height: thickness,
+  1022→            background: `linear-gradient(90deg, ${color}, transparent)`,
+  1023→          }}
+  1024→        />
+  1025→      ) : (
+  1026→        <div
+  1027→          className="w-full"
+  1028→          style={{ height: thickness, backgroundColor: color, opacity: 0.5 }}
+  1029→        />
+  1030→      )}
+  1031→    </div>
+  1032→  );
+  1033→}
+  1034→
+  1035→/* ------------------------------------------------------------------ *
+  1036→ * The dispatcher
+  1037→ * ------------------------------------------------------------------ */
+  1038→
+  1039→export function NodeContent({
+  1040→  node,
+  1041→  paper,
+  1042→  theme,
+  1043→  datasets,
+  1044→  filters,
+  1045→  mode = "edit",
+  1046→}: {
+  1047→  node: CanvasNode;
+  1048→  paper: PaperPalette;
+  1049→  /** phase 10 — the board's resolved design system, when one is carried */
+  1050→  theme?: ResolvedTheme | null;
+  1051→  datasets: DatasetRecord[];
+  1052→  filters: RowFilter[];
+  1053→  mode?: "edit" | "preview";
+  1054→}) {
+  1055→  const editingTextId = useDesignStore((s) => s.editingTextId);
+  1056→  const drillPath = useDesignStore((s) => s.drillState[node.id]) ?? [];
+  1057→  const view = useBoundView(node, datasets, filters, drillPath);
+  1058→  const editing = editingTextId === node.id;
+  1059→
+  1060→  switch (node.kind) {
+  1061→    case "metric":
+  1062→      return <MetricCard node={node} paper={paper} theme={theme} view={view} editing={editing} />;
+  1063→    case "chart":
+  1064→      return (
+  1065→        <ChartCard
+  1066→          node={node}
+  1067→          paper={paper}
+  1068→          theme={theme}
+  1069→          view={view}
+  1070→          mode={mode}
+  1071→          datasets={datasets}
+  1072→          drillPath={drillPath}
+  1073→        />
+  1074→      );
+  1075→    case "table":
+  1076→      return <TableCard node={node} paper={paper} theme={theme} view={view} />;
+  1077→    case "insight":
+  1078→      return <InsightCard node={node} paper={paper} editing={editing} />;
+  1079→    case "title":
+  1080→    case "subtitle":
+  1081→    case "text":
+  1082→      return <TextCard node={node} paper={paper} theme={theme} editing={editing} />;
+  1083→    case "image":
+  1084→      return <ImageCard node={node} paper={paper} />;
+  1085→    case "shape":
+  1086→      return <ShapeCard node={node} paper={paper} />;
+  1087→    case "divider":
+  1088→      return <DividerCard node={node} paper={paper} />;
+  1089→    case "filter":
+  1090→      return (
+  1091→        <FilterCard
+  1092→          node={node}
+  1093→          paper={paper}
+  1094→          view={
+  1095→            view
+  1096→              ? {
+  1097→                  values: view.filterValues ?? [],
+  1098→                  bounds: view.filterBounds ?? null,
+  1099→                  dateBounds: view.dateBounds ?? null,
+  1100→                }
+  1101→              : null
+  1102→          }
+  1103→        />
+  1104→      );
+  1105→    default:
+  1106→      return null;
+  1107→  }
+  1108→}

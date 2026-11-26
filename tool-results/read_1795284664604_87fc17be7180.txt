@@ -1,0 +1,772 @@
+     1→"use client";
+     2→
+     3→import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+     4→import { motion } from "framer-motion";
+     5→import {
+     6→  ArrowRight,
+     7→  Check,
+     8→  Circle,
+     9→  Compass,
+    10→  FileSpreadsheet,
+    11→  Loader2,
+    12→  Plus,
+    13→  RotateCcw,
+    14→  ShieldCheck,
+    15→  TriangleAlert,
+    16→  X,
+    17→} from "lucide-react";
+    18→import { toast } from "sonner";
+    19→
+    20→import { Monogram } from "@/components/brand/monogram";
+    21→import { DataTable } from "@/components/data/data-table";
+    22→import { parseFile, createSampleFile } from "@/engines/data";
+    23→import type { ParsedDataset } from "@/engines/data/types";
+    24→import { SettingsControls } from "@/components/import/settings-controls";
+    25→import { StudySummary } from "@/components/import/study-summary";
+    26→import { formatBytes, pluralize } from "@/lib/format";
+    27→import {
+    28→  addDatasetToProject,
+    29→  createProjectFromDatasets,
+    30→} from "@/lib/projects/manager";
+    31→import { newId } from "@/lib/projects/store";
+    32→import type { DatasetRecord } from "@/lib/projects/types";
+    33→import { Button } from "@/components/ui/button";
+    34→import {
+    35→  Dialog,
+    36→  DialogContent,
+    37→  DialogDescription,
+    38→  DialogHeader,
+    39→  DialogTitle,
+    40→} from "@/components/ui/dialog";
+    41→import { Input } from "@/components/ui/input";
+    42→import { cn } from "@/lib/utils";
+    43→import { useAppStore } from "@/stores/use-app-store";
+    44→import { useEditorStore } from "@/stores/use-editor-store";
+    45→import { useProjectsStore } from "@/stores/use-projects-store";
+    46→
+    47→/* ------------------------------------------------------------------ *
+    48→ * Queue model
+    49→ * ------------------------------------------------------------------ */
+    50→
+    51→/** Overrides the user set for one file (anything unset is auto-detected). */
+    52→interface FileSettings {
+    53→  encoding?: string;
+    54→  delimiter?: string;
+    55→  hasHeader?: boolean;
+    56→  sheetName?: string;
+    57→}
+    58→
+    59→interface QueueItem {
+    60→  key: string;
+    61→  file: File;
+    62→  status: "queued" | "working" | "ready" | "error";
+    63→  progress: number;
+    64→  parsed: ParsedDataset | null;
+    65→  error: string | null;
+    66→  settings: FileSettings;
+    67→}
+    68→
+    69→const ACCEPTED = ["csv", "xlsx", "xls"];
+    70→const MAX_BYTES = 200 * 1024 * 1024;
+    71→
+    72→let queueSeq = 0;
+    73→
+    74→const WORK_STEPS = [
+    75→  { label: "Reading your file", doneAt: 0.45 },
+    76→  { label: "Typing & parsing rows", doneAt: 0.85 },
+    77→  { label: "Profiling & studying columns", doneAt: 1.01 },
+    78→];
+    79→
+    80→/** Validated before it ever joins the queue. */
+    81→function fileError(file: File): string | null {
+    82→  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    83→  if (!ACCEPTED.includes(ext)) {
+    84→    return "Only CSV and Excel files (.csv, .xlsx, .xls) can be read.";
+    85→  }
+    86→  if (file.size > MAX_BYTES) {
+    87→    return "This file is over 200 MB. Please choose a smaller file for now.";
+    88→  }
+    89→  return null;
+    90→}
+    91→
+    92→/**
+    93→ * The import experience — a single composed moment: drop one file or a
+    94→ * hundred, watch Atelier study each (encoding, delimiter, header row,
+    95→ * types, statistics, intelligence), review and override how every file is
+    96→ * read, then commit. All parsing and profiling happens on the device.
+    97→ */
+    98→export function ImportDialog() {
+    99→  const { importOpen, importMode, importSample, closeImport, activeProjectId, openProject } =
+   100→    useAppStore();
+   101→  const editorAddDataset = useEditorStore((s) => s.addDataset);
+   102→
+   103→  const [items, setItems] = useState<QueueItem[]>([]);
+   104→  const [activeKey, setActiveKey] = useState<string | null>(null);
+   105→  const [name, setName] = useState("");
+   106→  const [saving, setSaving] = useState(false);
+   107→  const [dragging, setDragging] = useState(false);
+   108→  const inputRef = useRef<HTMLInputElement>(null);
+   109→  const lockRef = useRef<string | null>(null); // the item being parsed
+   110→  const sampleRef = useRef(false); // sample consumed for this opening
+   111→
+   112→  const reset = useCallback(() => {
+   113→    setItems([]);
+   114→    setActiveKey(null);
+   115→    setName("");
+   116→    setSaving(false);
+   117→    setDragging(false);
+   118→    lockRef.current = null;
+   119→  }, []);
+   120→
+   121→  const addFiles = useCallback((files: File[] | FileList) => {
+   122→    const fresh: QueueItem[] = [];
+   123→    for (const file of Array.from(files)) {
+   124→      const error = fileError(file);
+   125→      fresh.push({
+   126→        key: `q${++queueSeq}`,
+   127→        file,
+   128→        status: error ? "error" : "queued",
+   129→        progress: error ? 0 : 0.05,
+   130→        parsed: null,
+   131→        error,
+   132→        settings: {},
+   133→      });
+   134→    }
+   135→    if (fresh.length === 0) return;
+   136→    setItems((prev) => {
+   137→      const next = [...prev, ...fresh];
+   138→      return next;
+   139→    });
+   140→    setActiveKey((prevActive) => prevActive ?? fresh[0].key);
+   141→    if (fresh[0].status === "queued") {
+   142→      setName((prevName) => prevName || fresh[0].file.name.replace(/\.[^.]+$/, ""));
+   143→    }
+   144→  }, []);
+   145→
+   146→  const removeItem = useCallback((key: string) => {
+   147→    setItems((prev) => prev.filter((item) => item.key !== key));
+   148→    setActiveKey((prev) => {
+   149→      if (prev !== key) return prev;
+   150→      return null;
+   151→    });
+   152→  }, []);
+   153→
+   154→  /** Patch one queue item by key. */
+   155→  const patchItem = useCallback((key: string, patch: Partial<QueueItem>) => {
+   156→    setItems((prev) =>
+   157→      prev.map((item) => (item.key === key ? { ...item, ...patch } : item)),
+   158→    );
+   159→  }, []);
+   160→
+   161→  /** Parse (or re-parse, with overrides) exactly one queue item. */
+   162→  const processItem = useCallback(
+   163→    async (key: string) => {
+   164→      const item = items.find((i) => i.key === key);
+   165→      if (!item) return;
+   166→      lockRef.current = key;
+   167→      patchItem(key, { status: "working", progress: 0.05, error: null });
+   168→      try {
+   169→        const parsed = await parseFile(item.file, (fraction) => {
+   170→          patchItem(key, { progress: Math.min(1, Math.max(0.05, fraction)) });
+   171→        }, item.settings);
+   172→        patchItem(key, { status: "ready", progress: 1, parsed });
+   173→      } catch (e) {
+   174→        patchItem(key, {
+   175→          status: "error",
+   176→          progress: 0,
+   177→          parsed: null,
+   178→          error:
+   179→            e instanceof Error
+   180→              ? e.message
+   181→              : "The file could not be read. It may be empty or encoded in an unexpected way.",
+   182→        });
+   183→      } finally {
+   184→        lockRef.current = null;
+   185→      }
+   186→    },
+   187→    [items, patchItem]
+   188→  );
+   189→
+   190→  /** Sequential pump: one file studied at a time, in arrival order. */
+   191→  useEffect(() => {
+   192→    if (!importOpen) return;
+   193→    if (lockRef.current !== null) return;
+   194→    if (items.some((i) => i.status === "working")) return;
+   195→    const next = items.find((i) => i.status === "queued");
+   196→    if (!next) return;
+   197→    void processItem(next.key);
+   198→  }, [items, importOpen, processItem]);
+   199→
+   200→  /** When the active file disappears, look at whatever remains. */
+   201→  useEffect(() => {
+   202→    if (items.length === 0 || activeKey === null) return;
+   203→    if (!items.some((i) => i.key === activeKey)) {
+   204→      setActiveKey(items[0]?.key ?? null);
+   205→    }
+   206→  }, [items, activeKey]);
+   207→
+   208→  /** Default the project name to the first ready file's stem. */
+   209→  useEffect(() => {
+   210→    if (name.trim() !== "") return;
+   211→    const firstReady = items.find((i) => i.status === "ready" && i.parsed);
+   212→    if (firstReady?.parsed) setName(firstReady.parsed.name);
+   213→  }, [items, name]);
+   214→
+   215→  // Consume the "explore a sample" invitation exactly once per opening;
+   216→  // reset when the curtain falls.
+   217→  useEffect(() => {
+   218→    if (!importOpen) {
+   219→      reset();
+   220→      sampleRef.current = false;
+   221→      return;
+   222→    }
+   223→    if (importSample && !sampleRef.current) {
+   224→      sampleRef.current = true;
+   225→      addFiles([createSampleFile()]);
+   226→    }
+   227→  }, [importOpen, importSample, reset, addFiles]);
+   228→
+   229→  const active = items.find((i) => i.key === activeKey) ?? items[0] ?? null;
+   230→  const readyItems = items.filter((i) => i.status === "ready" && i.parsed);
+   231→  const totalBytes = items.reduce((sum, i) => sum + i.file.size, 0);
+   232→  const hasErrors = items.some((i) => i.status === "error");
+   233→
+   234→  const onConfirm = useCallback(async () => {
+   235→    if (readyItems.length === 0) return;
+   236→    setSaving(true);
+   237→    try {
+   238→      const records: DatasetRecord[] = readyItems.map((item) => ({
+   239→        id: newId(),
+   240→        projectId:
+   241→          importMode === "append" && activeProjectId ? activeProjectId : "",
+   242→        name: item.parsed!.name,
+   243→        sourceName: item.parsed!.sourceName,
+   244→        kind: item.parsed!.kind,
+   245→        sizeBytes: item.parsed!.sizeBytes,
+   246→        rowCount: item.parsed!.profile.rowCount,
+   247→        columns: item.parsed!.columns,
+   248→        profile: item.parsed!.profile,
+   249→        rows: item.parsed!.rows,
+   250→        diagnostics: item.parsed!.diagnostics,
+   251→        intelligence: item.parsed!.intelligence,
+   252→      }));
+   253→
+   254→      if (importMode === "append" && activeProjectId) {
+   255→        for (const record of records) {
+   256→          await addDatasetToProject(record);
+   257→          editorAddDataset(record);
+   258→        }
+   259→        await useProjectsStore.getState().refresh();
+   260→        toast.success(
+   261→          records.length === 1 ? "Dataset added" : `${records.length} datasets added`,
+   262→          {
+   263→            description:
+   264→              records.length === 1
+   265→                ? `“${records[0].name}” joined the project.`
+   266→                : "They joined the project's archive.",
+   267→          },
+   268→        );
+   269→        closeImport();
+   270→      } else {
+   271→        const meta = await createProjectFromDatasets(name.trim() || records[0].name, records);
+   272→        toast.success("Project created", {
+   273→          description: `“${meta.name}” is ready — the workspace is opening.`,
+   274→        });
+   275→        closeImport();
+   276→        openProject(meta.id);
+   277→      }
+   278→    } catch {
+   279→      toast.error("Could not save", {
+   280→        description:
+   281→          "The project could not be written to this device’s local storage. Please try again.",
+   282→      });
+   283→    } finally {
+   284→      setSaving(false);
+   285→    }
+   286→  }, [
+   287→    readyItems,
+   288→    name,
+   289→    importMode,
+   290→    activeProjectId,
+   291→    editorAddDataset,
+   292→    closeImport,
+   293→    openProject,
+   294→  ]);
+   295→
+   296→  const typedSummary = useMemo(() => {
+   297→    if (!active?.parsed) return "";
+   298→    const counts = new Map<string, number>();
+   299→    for (const col of active.parsed.columns) {
+   300→      counts.set(col.type, (counts.get(col.type) ?? 0) + 1);
+   301→    }
+   302→    return [...counts.entries()]
+   303→      .map(([type, n]) => `${n} ${type === "boolean" ? "true/false" : type}`)
+   304→      .join(", ");
+   305→  }, [active]);
+   306→
+   307→  const confirmLabel =
+   308→    importMode === "append"
+   309→      ? readyItems.length === 1
+   310→        ? "Add dataset"
+   311→        : `Add ${readyItems.length} datasets`
+   312→      : readyItems.length === 1
+   313→        ? "Create project"
+   314→        : `Create project · ${readyItems.length} datasets`;
+   315→
+   316→  return (
+   317→    <Dialog open={importOpen} onOpenChange={(o) => !o && closeImport()}>
+   318→      <DialogContent className="max-h-[92vh] gap-0 overflow-hidden p-0 sm:max-w-3xl">
+   319→        <div className="max-h-[92vh] overflow-y-auto">
+   320→          {/* ---- Choose files ---- */}
+   321→          {items.length === 0 ? (
+   322→            <div>
+   323→              <DialogHeader className="p-6 pb-5">
+   324→                <DialogTitle className="font-display text-2xl font-semibold tracking-tight">
+   325→                  {importMode === "append" ? "Add datasets" : "Begin a new project"}
+   326→                </DialogTitle>
+   327→                <DialogDescription>
+   328→                  Drop one file or several — each is read, typed and studied
+   329→                  entirely on this device.
+   330→                </DialogDescription>
+   331→              </DialogHeader>
+   332→
+   333→              <div
+   334→                role="button"
+   335→                tabIndex={0}
+   336→                aria-label="Choose CSV or Excel files, or drop them here"
+   337→                onClick={() => inputRef.current?.click()}
+   338→                onKeyDown={(e) => {
+   339→                  if (e.key === "Enter" || e.key === " ") {
+   340→                    e.preventDefault();
+   341→                    inputRef.current?.click();
+   342→                  }
+   343→                }}
+   344→                onDragOver={(e) => {
+   345→                  e.preventDefault();
+   346→                  setDragging(true);
+   347→                }}
+   348→                onDragLeave={() => setDragging(false)}
+   349→                onDrop={(e) => {
+   350→                  e.preventDefault();
+   351→                  setDragging(false);
+   352→                  const files = e.dataTransfer.files;
+   353→                  if (files && files.length > 0) addFiles(files);
+   354→                }}
+   355→                className={cn(
+   356→                  "group relative mx-6 flex cursor-pointer flex-col items-center rounded-lg border border-dashed p-10 text-center outline-none transition-all duration-300 ease-luxe",
+   357→                  dragging
+   358→                    ? "border-gold bg-gold-soft/70 shadow-card"
+   359→                    : "border-border bg-card/60 hover:border-gold/60 hover:bg-card"
+   360→                )}
+   361→              >
+   362→                <Monogram size={44} />
+   363→                <p className="mt-4 font-display text-xl font-semibold">Drop your files here</p>
+   364→                <p className="mt-1 text-xs text-muted-foreground">or</p>
+   365→                <Button variant="secondary" size="sm" className="mt-3" tabIndex={-1}>
+   366→                  Browse files
+   367→                </Button>
+   368→                <p className="mt-6 text-[10px] font-medium uppercase tracking-[0.2em] text-muted-foreground">
+   369→                  CSV · XLSX · XLS — one or many
+   370→                </p>
+   371→                <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground/80">
+   372→                  Large files take a moment — everything stays on this device.
+   373→                </p>
+   374→              </div>
+   375→
+   376→              <div className="flex flex-col items-center justify-between gap-3 px-6 py-5 text-[11px] text-muted-foreground sm:flex-row">
+   377→                <span className="inline-flex items-center gap-1.5">
+   378→                  <ShieldCheck className="size-3.5 text-gold-strong" />
+   379→                  Parsed on this device — never uploaded.
+   380→                </span>
+   381→                <button
+   382→                  type="button"
+   383→                  onClick={() => addFiles([createSampleFile()])}
+   384→                  className="inline-flex items-center gap-1.5 text-gold-strong underline-offset-4 transition hover:underline"
+   385→                >
+   386→                  <Compass className="size-3.5" />
+   387→                  No file at hand? Explore a sample
+   388→                </button>
+   389→              </div>
+   390→            </div>
+   391→          ) : (
+   392→            /* ---- Review ---- */
+   393→            <div>
+   394→              <DialogHeader className="flex flex-row items-start justify-between space-y-0 p-6 pb-4">
+   395→                <div>
+   396→                  <DialogTitle className="font-display text-2xl font-semibold leading-tight tracking-tight">
+   397→                    {importMode === "append" ? "Review these datasets" : "Review your files"}
+   398→                  </DialogTitle>
+   399→                  <DialogDescription className="mt-1.5">
+   400→                    <span className="tabular">
+   401→                      {pluralize(items.length, "file")} · {formatBytes(totalBytes)}
+   402→                    </span>
+   403→                    <span aria-hidden> — </span>
+   404→                    <span>
+   405→                      {readyItems.length === items.length
+   406→                        ? "all studied. Confirm below, or tune how a file is read."
+   407→                        : "Atelier is studying them in order…"}
+   408→                    </span>
+   409→                  </DialogDescription>
+   410→                </div>
+   411→                <Button
+   412→                  variant="outline"
+   413→                  size="sm"
+   414→                  className="gap-2"
+   415→                  onClick={() => inputRef.current?.click()}
+   416→                >
+   417→                  <Plus className="size-3.5" />
+   418→                  More files
+   419→                </Button>
+   420→              </DialogHeader>
+   421→
+   422→              {/* File queue chips */}
+   423→              <div
+   424→                role="tablist"
+   425→                aria-label="Imported files"
+   426→                className="flex flex-wrap gap-2 border-y border-border bg-secondary/40 px-4 py-2.5"
+   427→              >
+   428→                {items.map((item) => {
+   429→                  const isActive = item.key === active?.key;
+   430→                  return (
+   431→                    <div
+   432→                      key={item.key}
+   433→                      role="tab"
+   434→                      aria-selected={isActive}
+   435→                      tabIndex={0}
+   436→                      onKeyDown={(e) => {
+   437→                        if (e.key === "Enter" || e.key === " ") {
+   438→                          e.preventDefault();
+   439→                          setActiveKey(item.key);
+   440→                        }
+   441→                      }}
+   442→                      onClick={() => setActiveKey(item.key)}
+   443→                      className={cn(
+   444→                        "group flex max-w-full cursor-pointer items-center gap-2 rounded-full border py-1 pl-2.5 pr-1.5 text-[11.5px] transition-all duration-200 ease-luxe",
+   445→                        isActive
+   446→                          ? "border-gold/50 bg-gold-soft/70 text-foreground"
+   447→                          : "border-border bg-card text-foreground/75 hover:border-gold/30"
+   448→                      )}
+   449→                    >
+   450→                      {item.status === "ready" ? (
+   451→                        <Check className="size-3 shrink-0 text-gold-strong" aria-hidden />
+   452→                      ) : item.status === "working" ? (
+   453→                        <Loader2 className="size-3 shrink-0 animate-spin text-gold" aria-hidden />
+   454→                      ) : item.status === "error" ? (
+   455→                        <TriangleAlert className="size-3 shrink-0 text-destructive" aria-hidden />
+   456→                      ) : (
+   457→                        <Circle className="size-3 shrink-0 opacity-40" aria-hidden />
+   458→                      )}
+   459→                      <span className="max-w-40 truncate font-medium">
+   460→                        {item.file.name}
+   461→                      </span>
+   462→                      {item.status === "ready" ? (
+   463→                        <span className="hidden shrink-0 text-[9.5px] tabular text-muted-foreground sm:inline">
+   464→                          {pluralize(item.parsed?.profile.rowCount ?? 0, "row")}
+   465→                        </span>
+   466→                      ) : null}
+   467→                      <button
+   468→                        type="button"
+   469→                        aria-label={`Remove ${item.file.name} from the queue`}
+   470→                        onClick={(e) => {
+   471→                          e.stopPropagation();
+   472→                          removeItem(item.key);
+   473→                        }}
+   474→                        className="flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 transition-colors duration-150 hover:bg-foreground/10 hover:text-foreground"
+   475→                      >
+   476→                        <X className="size-2.5" />
+   477→                      </button>
+   478→                    </div>
+   479→                  );
+   480→                })}
+   481→              </div>
+   482→
+   483→              {/* The active file */}
+   484→              {active ? (
+   485→                active.status === "working" ? (
+   486→                  <div className="flex flex-col items-center px-6 py-14 text-center">
+   487→                    <motion.div
+   488→                      animate={{ rotate: 360 }}
+   489→                      transition={{ duration: 16, ease: "linear", repeat: Infinity }}
+   490→                    >
+   491→                      <Monogram size={52} />
+   492→                    </motion.div>
+   493→                    <p className="mt-5 font-display text-xl font-semibold tracking-tight">
+   494→                      Studying “{active.file.name}”
+   495→                    </p>
+   496→                    <p className="mt-1 text-xs text-muted-foreground">
+   497→                      <span className="tabular">{formatBytes(active.file.size)}</span>
+   498→                      <span aria-hidden> — </span>
+   499→                      encoding, structure, types, statistics
+   500→                    </p>
+   501→                    <div className="mt-7 h-1 w-64 overflow-hidden rounded-full bg-muted">
+   502→                      <div
+   503→                        className="h-full rounded-full bg-gold transition-[width] duration-300 ease-luxe"
+   504→                        style={{ width: `${Math.round(active.progress * 100)}%` }}
+   505→                        role="progressbar"
+   506→                        aria-valuenow={Math.round(active.progress * 100)}
+   507→                        aria-valuemin={0}
+   508→                        aria-valuemax={100}
+   509→                        aria-label="Study progress"
+   510→                      />
+   511→                    </div>
+   512→                    <ol className="mt-6 space-y-2.5 text-left text-[13px]">
+   513→                      {WORK_STEPS.map((step, i) => {
+   514→                        const done = active.progress >= step.doneAt;
+   515→                        const activeStep =
+   516→                          !done && (i === 0 || active.progress >= WORK_STEPS[i - 1].doneAt);
+   517→                        return (
+   518→                          <li
+   519→                            key={step.label}
+   520→                            className={cn(
+   521→                              "flex items-center gap-2.5 transition-colors duration-300",
+   522→                              done
+   523→                                ? "text-foreground/80"
+   524→                                : activeStep
+   525→                                  ? "text-foreground/60"
+   526→                                  : "text-muted-foreground/60"
+   527→                            )}
+   528→                          >
+   529→                            {done ? (
+   530→                              <Check className="size-3.5 text-gold-strong" />
+   531→                            ) : activeStep ? (
+   532→                              <Loader2 className="size-3.5 animate-spin text-gold" />
+   533→                            ) : (
+   534→                              <Circle className="size-3.5 opacity-40" />
+   535→                            )}
+   536→                            {step.label}
+   537→                          </li>
+   538→                        );
+   539→                      })}
+   540→                    </ol>
+   541→                  </div>
+   542→                ) : active.status === "error" ? (
+   543→                  <div className="px-6 py-10">
+   544→                    <div
+   545→                      role="alert"
+   546→                      className="flex items-start gap-3 rounded-md border border-destructive/30 bg-destructive/[0.06] px-4 py-3"
+   547→                    >
+   548→                      <TriangleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+   549→                      <div className="min-w-0">
+   550→                        <p className="text-sm font-medium">
+   551→                          “{active.file.name}” could not be read
+   552→                        </p>
+   553→                        <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+   554→                          {active.error}
+   555→                        </p>
+   556→                      </div>
+   557→                    </div>
+   558→                    <div className="mt-4 flex items-center gap-2">
+   559→                      <Button
+   560→                        variant="outline"
+   561→                        size="sm"
+   562→                        onClick={() => removeItem(active.key)}
+   563→                      >
+   564→                        Remove it
+   565→                      </Button>
+   566→                      <Button
+   567→                        variant="secondary"
+   568→                        size="sm"
+   569→                        onClick={() =>
+   570→                          patchItem(active.key, { status: "queued", error: null })
+   571→                        }
+   572→                      >
+   573→                        Try again
+   574→                      </Button>
+   575→                      {Object.keys(active.settings).length > 0 ? (
+   576→                        <Button
+   577→                          variant="ghost"
+   578→                          size="sm"
+   579→                          title="Clear your overrides and re-read with automatic detection"
+   580→                          onClick={() =>
+   581→                            setItems((prev) =>
+   582→                              prev.map((item) =>
+   583→                                item.key === active.key
+   584→                                  ? {
+   585→                                      ...item,
+   586→                                      settings: {},
+   587→                                      status: "queued",
+   588→                                      parsed: null,
+   589→                                      progress: 0.05,
+   590→                                      error: null,
+   591→                                    }
+   592→                                  : item,
+   593→                              ),
+   594→                            )
+   595→                          }
+   596→                        >
+   597→                          <RotateCcw className="size-3.5" />
+   598→                          Reset options
+   599→                        </Button>
+   600→                      ) : null}
+   601→                    </div>
+   602→                  </div>
+   603→                ) : active.parsed ? (
+   604→                  <div className="px-4 py-4 sm:px-6">
+   605→                    <p className="eyebrow">How this file is read</p>
+   606→                    <SettingsControls
+   607→                      className="mt-2.5"
+   608→                      diagnostics={active.parsed.diagnostics}
+   609→                      overrides={active.settings}
+   610→                      onOverride={(patch) => {
+   611→                        setItems((prev) =>
+   612→                          prev.map((item) =>
+   613→                            item.key === active.key
+   614→                              ? {
+   615→                                  ...item,
+   616→                                  settings: { ...item.settings, ...patch },
+   617→                                  status: "queued",
+   618→                                  parsed: null,
+   619→                                  progress: 0.05,
+   620→                                  error: null,
+   621→                                }
+   622→                              : item,
+   623→                          ),
+   624→                        );
+   625→                      }}
+   626→                    />
+   627→
+   628→                    <p className="eyebrow mt-5">Preview</p>
+   629→                    <div className="mt-2.5 rounded-lg border border-border bg-card/60">
+   630→                      <DataTable
+   631→                        columns={active.parsed.columns}
+   632→                        rows={active.parsed.rows}
+   633→                        maxRows={8}
+   634→                      />
+   635→                      <p className="border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
+   636→                        Showing the first{" "}
+   637→                        <span className="tabular">
+   638→                          {Math.min(8, active.parsed.profile.rowCount).toLocaleString()}
+   639→                        </span>{" "}
+   640→                        of{" "}
+   641→                        <span className="tabular">
+   642→                          {active.parsed.profile.rowCount.toLocaleString()}
+   643→                        </span>{" "}
+   644→                        rows
+   645→                        <span aria-hidden> — </span>
+   646→                        {typedSummary ? `typed as ${typedSummary}` : "ready"}
+   647→                      </p>
+   648→                    </div>
+   649→
+   650→                    {active.parsed.diagnostics.rowErrors > 0 ? (
+   651→                      <div
+   652→                        role="status"
+   653→                        className="mt-3 flex items-start gap-2.5 rounded-md border border-gold/25 bg-gold-soft/40 px-3.5 py-2.5"
+   654→                      >
+   655→                        <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-strong" />
+   656→                        <p className="text-[11.5px] leading-relaxed text-foreground/75">
+   657→                          <span className="font-medium tabular">
+   658→                            {active.parsed.diagnostics.rowErrors.toLocaleString()}
+   659→                          </span>{" "}
+   660→                          {active.parsed.diagnostics.rowErrors === 1 ? "row" : "rows"}{" "}
+   661→                          {active.parsed.diagnostics.rowErrors === 1
+   662→                            ? "has"
+   663→                            : "have"}{" "}
+   664→                          an unexpected field count and{" "}
+   665→                          {active.parsed.diagnostics.rowErrors === 1 ? "was" : "were"}{" "}
+   666→                          padded or trimmed.{" "}
+   667→                          {active.parsed.diagnostics.warnings[0]
+   668→                            ? `First: ${active.parsed.diagnostics.warnings[0].message}.`
+   669→                            : ""}
+   670→                        </p>
+   671→                      </div>
+   672→                    ) : null}
+   673→
+   674→                    <StudySummary
+   675→                      className="mt-4"
+   676→                      report={active.parsed.intelligence}
+   677→                    />
+   678→                  </div>
+   679→                ) : null
+   680→              ) : (
+   681→                <div className="flex flex-col items-center gap-3 px-6 py-14 text-center">
+   682→                  <FileSpreadsheet className="size-8 text-muted-foreground/50" aria-hidden />
+   683→                  <p className="text-sm text-muted-foreground">
+   684→                    Every file was removed. Add one to begin again.
+   685→                  </p>
+   686→                  <Button variant="outline" size="sm" onClick={() => inputRef.current?.click()}>
+   687→                    <Plus className="size-3.5" />
+   688→                    Add files
+   689→                  </Button>
+   690→                </div>
+   691→              )}
+   692→
+   693→              {/* Commit */}
+   694→              {items.length > 0 ? (
+   695→                <div className="flex flex-col gap-4 border-t border-border bg-secondary/30 p-6 sm:flex-row sm:items-end sm:justify-between">
+   696→                  <div className="min-w-0 flex-1">
+   697→                    {importMode === "create" ? (
+   698→                      <>
+   699→                        <label htmlFor="atelier-import-name" className="eyebrow">
+   700→                          Project name
+   701→                        </label>
+   702→                        <Input
+   703→                          id="atelier-import-name"
+   704→                          value={name}
+   705→                          maxLength={80}
+   706→                          onChange={(e) => setName(e.target.value)}
+   707→                          className="mt-2 h-10 max-w-xs"
+   708→                          placeholder={readyItems[0]?.parsed?.name ?? "Untitled project"}
+   709→                        />
+   710→                      </>
+   711→                    ) : (
+   712→                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+   713→                        <span className="tabular">
+   714→                          {readyItems.length === 1
+   715→                            ? "One dataset joins"
+   716→                            : `${readyItems.length} datasets join`}
+   717→                        </span>{" "}
+   718→                        the current project's archive.
+   719→                      </p>
+   720→                    )}
+   721→                  </div>
+   722→                  <div className="flex flex-wrap items-center gap-2">
+   723→                    {hasErrors ? (
+   724→                      <span className="mr-1 hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:inline-flex">
+   725→                        <TriangleAlert className="size-3.5 text-destructive/80" />
+   726→                        {items.filter((i) => i.status === "error").length} unreadable
+   727→                      </span>
+   728→                    ) : null}
+   729→                    <Button
+   730→                      variant="outline"
+   731→                      onClick={() => {
+   732→                        reset();
+   733→                      }}
+   734→                    >
+   735→                      Start over
+   736→                    </Button>
+   737→                    <Button
+   738→                      className="gap-2"
+   739→                      disabled={saving || readyItems.length === 0 || (importMode === "create" && !name.trim())}
+   740→                      onClick={() => void onConfirm()}
+   741→                    >
+   742→                      {saving ? (
+   743→                        <Loader2 className="size-4 animate-spin" />
+   744→                      ) : (
+   745→                        <ArrowRight className="size-4" />
+   746→                      )}
+   747→                      {confirmLabel}
+   748→                    </Button>
+   749→                  </div>
+   750→                </div>
+   751→              ) : null}
+   752→            </div>
+   753→          )}
+   754→
+   755→          {/* Picker lives outside both stages so "More files" always works */}
+   756→          <input
+   757→            ref={inputRef}
+   758→            type="file"
+   759→            accept=".csv,.xlsx,.xls"
+   760→            multiple
+   761→            className="hidden"
+   762→            onChange={(e) => {
+   763→              if (e.target.files && e.target.files.length > 0) addFiles(e.target.files);
+   764→              e.target.value = "";
+   765→            }}
+   766→          />
+   767→        </div>
+   768→      </DialogContent>
+   769→    </Dialog>
+   770→  );
+   771→}
+   772→

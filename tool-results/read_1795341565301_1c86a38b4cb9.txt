@@ -1,0 +1,1702 @@
+     1→/**
+     2→ * ATELIER — VISUALIZATION ENGINE · CHART COMPOSITION
+     3→ *
+     4→ * Converts chart specs into ECharts options dressed in the Atelier
+     5→ * identity: hairline axes, tabular numerals, forest-green and champagne
+     6→ * series, quiet tooltips. Colors resolve from the live CSS theme tokens
+     7→ * when charts hang in the app chrome; when they are printed on a canvas
+     8→ * paper (the dashboard artboard), a paper-calibrated palette takes over
+     9→ * so charts follow the paper, not the room.
+    10→ *
+    11→ * PHASE 5 dresses every builder with the chart's presentation wardrobe —
+    12→ * orientation, styling, annotations, typography — carried on ChartThemeOpts
+    13→ * (`opts.config`). Every field is optional and sparse: unset fields keep
+    14→ * the phase-4 house look, untouched.
+    15→ */
+    16→
+    17→import type {
+    18→  BarSeriesOption,
+    19→  EChartsOption,
+    20→  LineSeriesOption,
+    21→  ScatterSeriesOption,
+    22→  XAxisComponentOption,
+    23→  YAxisComponentOption,
+    24→} from "echarts";
+    25→import type { NumericPresentation } from "@/engines/data/types";
+    26→import type {
+    27→  ChartConditionalRule,
+    28→  ChartConfig,
+    29→  ChartRefLine,
+    30→} from "@/engines/editor/types";
+    31→import { STYLE_SWATCHES } from "@/engines/editor/types";
+    32→import {
+    33→  formatByPresentation,
+    34→  formatCompactByPresentation,
+    35→  formatIsoDate,
+    36→} from "@/lib/format";
+    37→import type { ChartSpec } from "./types";
+    38→
+    39→/* ------------------------------------------------------------------ *
+    40→ * PHASE 5 — shared helpers (colour resolution, axis formatting,
+    41→ * annotations, typography)
+    42→ * ------------------------------------------------------------------ */
+    43→
+    44→/** The per-kind axis dressing the house style kept before phase 5. */
+    45→export function chartAxisDefaults(kind: string): {
+    46→  gridlines: boolean;
+    47→  xLabels: boolean;
+    48→  yLabels: boolean;
+    49→} {
+    50→  switch (kind) {
+    51→    case "line":
+    52→    case "area":
+    53→    case "scatter":
+    54→      return { gridlines: true, xLabels: true, yLabels: true };
+    55→    case "hbar":
+    56→      return { gridlines: false, xLabels: false, yLabels: true };
+    57→    case "bar":
+    58→      return { gridlines: false, xLabels: true, yLabels: false };
+    59→    default:
+    60→      return { gridlines: false, xLabels: true, yLabels: true };
+    61→  }
+    62→}
+    63→
+    64→/** Resolve a swatch id (or raw hex, or null) to a concrete colour. */
+    65→export function resolveSeriesColor(color: string | null | undefined, fallback: string): string {
+    66→  if (!color) return fallback;
+    67→  if (color.startsWith("#")) return color;
+    68→  const swatch = STYLE_SWATCHES.find((s) => s.id === color);
+    69→  return swatch?.value ?? fallback;
+    70→}
+    71→
+    72→function cssVar(name: string, fallback: string): string {
+    73→  if (typeof document === "undefined") return fallback;
+    74→  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    75→  return value || fallback;
+    76→}
+    77→
+    78→function toRgba(hexOrColor: string, alpha: number): string {
+    79→  const hex = hexOrColor.replace("#", "");
+    80→  if (hex.length === 6) {
+    81→    const r = parseInt(hex.slice(0, 2), 16);
+    82→    const g = parseInt(hex.slice(2, 4), 16);
+    83→    const b = parseInt(hex.slice(4, 6), 16);
+    84→    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    85→  }
+    86→  return hexOrColor;
+    87→}
+    88→
+    89→/** "2025-03-03" → "Mar 3" · "2025-03" → "Mar 26"-style month labels */
+    90→function pointLabel(label: string): string {
+    91→  if (/^\d{4}-\d{2}-\d{2}$/.test(label)) return formatIsoDate(label);
+    92→  if (/^\d{4}-\d{2}$/.test(label)) {
+    93→    const d = new Date(`${label}-01T00:00:00`);
+    94→    if (!Number.isNaN(d.getTime())) {
+    95→      return d.toLocaleDateString("en", { month: "short", year: "2-digit" });
+    96→    }
+    97→  }
+    98→  if (/^\d{4}-Q\d$/.test(label)) return label;
+    99→  if (/^\d{4}$/.test(label)) return label;
+   100→  return label;
+   101→}
+   102→
+   103→function shorten(label: string, max = 10): string {
+   104→  return label.length > max ? `${label.slice(0, max - 1)}…` : label;
+   105→}
+   106→
+   107→interface TokenSet {
+   108→  border: string;
+   109→  muted: string;
+   110→  foreground: string;
+   111→  popover: string;
+   112→  green: string;
+   113→  gold: string;
+   114→  palette: string[];
+   115→  font: string;
+   116→  gridline: string;
+   117→}
+   118→
+   119→type Theme = "light" | "dark";
+   120→
+   121→/**
+   122→ * Where the chart hangs: "chrome" resolves the app-theme tokens from CSS
+   123→ * variables; "paper" uses the fixed palettes calibrated for the canvas
+   124→ * papers (so a chart on the ink paper stays dark even in a light room).
+   125→ * `config` carries the chart's phase-5 presentation wardrobe. Phase 7
+   126→ * adds the cross-filter dress: `highlight` holds the values the reader
+   127→ * has cross-filtered on this chart's own field — the rest dim to a
+   128→ * whisper — and `clickHint` appends one line of instruction to every
+   129→ * tooltip, so the interaction explains itself where it happens.
+   130→ */
+   131→export interface ChartThemeOpts {
+   132→  surface?: "chrome" | "paper";
+   133→  /** paper surfaces: true when the paper reads dark */
+   134→  paperDark?: boolean;
+   135→  /** phase 5 — presentation config from the chart node's spec */
+   136→  config?: ChartConfig;
+   137→  /** phase 7 — cross-filtered values on the chart's own field */
+   138→  highlight?: string[];
+   139→  /** phase 7 — the tooltip's click affordance, e.g. "Click to filter the board" */
+   140→  clickHint?: string;
+   141→}
+   142→
+   143→function tokens(theme: Theme): TokenSet {
+   144→  const dark = theme === "dark";
+   145→  return {
+   146→    border: cssVar("--border", dark ? "#262b26" : "#e3dfd2"),
+   147→    muted: cssVar("--muted-foreground", dark ? "#9fa092" : "#6c6a5f"),
+   148→    foreground: cssVar("--foreground", dark ? "#e9e6db" : "#20241f"),
+   149→    popover: cssVar("--popover", dark ? "#151815" : "#fbfaf5"),
+   150→    green: cssVar("--chart-1", dark ? "#3d704f" : "#2e5b43"),
+   151→    gold: cssVar("--chart-2", dark ? "#c7a567" : "#a4863c"),
+   152→    palette: [
+   153→      cssVar("--chart-1", dark ? "#3d704f" : "#2e5b43"),
+   154→      cssVar("--chart-2", dark ? "#c7a567" : "#a4863c"),
+   155→      cssVar("--chart-3", dark ? "#8faa9b" : "#7c9689"),
+   156→      cssVar("--chart-4", dark ? "#c15a4b" : "#8f3a2d"),
+   157→      cssVar("--chart-5", dark ? "#8a8676" : "#5c5a4e"),
+   158→    ],
+   159→    font: `${cssVar("--font-sans-stack", "system-ui")}, ui-sans-serif, system-ui, sans-serif`,
+   160→    // Whisper-faint guides, calibrated per theme
+   161→    gridline: dark ? "rgba(233,230,219,0.10)" : "rgba(32,36,31,0.12)",
+   162→  };
+   163→}
+   164→
+   165→/** Paper palettes — mirrors of the theme tokens, fixed per paper mode. */
+   166→function paperTokens(dark: boolean): TokenSet {
+   167→  return {
+   168→    border: dark ? "#2b2f2a" : "#e3dfd2",
+   169→    muted: dark ? "#9fa092" : "#6c6a5f",
+   170→    foreground: dark ? "#e9e6db" : "#20241f",
+   171→    popover: dark ? "#1c1f1b" : "#fffdf7",
+   172→    green: dark ? "#3d704f" : "#2e5b43",
+   173→    gold: dark ? "#c7a567" : "#a4863c",
+   174→    palette: [
+   175→      dark ? "#3d704f" : "#2e5b43",
+   176→      dark ? "#c7a567" : "#a4863c",
+   177→      dark ? "#8faa9b" : "#7c9689",
+   178→      dark ? "#c15a4b" : "#8f3a2d",
+   179→      dark ? "#8a8676" : "#5c5a4e",
+   180→    ],
+   181→    font: `${cssVar("--font-sans-stack", "system-ui")}, ui-sans-serif, system-ui, sans-serif`,
+   182→    gridline: dark ? "rgba(233,230,219,0.10)" : "rgba(32,36,31,0.12)",
+   183→  };
+   184→}
+   185→
+   186→function resolveTokens(theme: Theme, opts?: ChartThemeOpts): TokenSet {
+   187→  if (opts?.surface === "paper") return paperTokens(opts.paperDark === true);
+   188→  return tokens(theme);
+   189→}
+   190→
+   191→const compact = (v: number) => (Math.abs(v) >= 10_000 ? formatCompact(v) : formatNumber(v));
+   192→
+   193→function formatCompact(v: number): string {
+   194→  return v.toLocaleString("en", { notation: "compact", maximumFractionDigits: 1 });
+   195→}
+   196→
+   197→function formatNumber(v: number): string {
+   198→  return v.toLocaleString("en", { maximumFractionDigits: 2 });
+   199→}
+   200→
+   201→/** Presentation-aware compact formatter for axes and callouts. */
+   202→function byPresentation(
+   203→  v: number,
+   204→  presentation?: NumericPresentation,
+   205→  currencySymbol?: string,
+   206→): string {
+   207→  return formatCompactByPresentation(v, presentation, currencySymbol);
+   208→}
+   209→
+   210→/* ------------------------------------------------------------------ *
+   211→ * PHASE 5 — the presentation wardrobe (typography, colour, axes,
+   212→ * annotations, legends, tooltips). Sparse by design: every helper reads
+   213→ * only the fields the user set and leaves the rest to the house.
+   214→ * ------------------------------------------------------------------ */
+   215→
+   216→/** The chart's voice — the editorial serif when asked for, the house sans otherwise. */
+   217→function fontOf(t: TokenSet, cfg: ChartConfig): string {
+   218→  if (cfg.fontFamily === "display") {
+   219→    return `${cssVar("--font-display-stack", '"Iowan Old Style", Palatino, Georgia, serif')}, serif`;
+   220→  }
+   221→  return t.font;
+   222→}
+   223→
+   224→/** Annotation size — quiet by default, tuned from the style panel. */
+   225→function labelSizeOf(cfg: ChartConfig): number {
+   226→  return cfg.labelFontSize ?? 9.5;
+   227→}
+   228→
+   229→/** The currency glyph, borrowed from the public formatter (its unit numeral subtracted). */
+   230→function currencyGlyph(symbol?: string): string {
+   231→  return formatCompactByPresentation(1, "currency", symbol).replace(/1$/, "");
+   232→}
+   233→
+   234→/**
+   235→ * The value-axis number formatter: fixed decimals, ledger compaction,
+   236→ * prefix and suffix — each applied only when asked for. With every
+   237→ * control unset it is the house `byPresentation` axis dressing.
+   238→ */
+   239→function axisNumberFormatter(
+   240→  cfg: ChartConfig,
+   241→  presentation?: NumericPresentation,
+   242→  currencySymbol?: string,
+   243→): (v: number) => string {
+   244→  const fixed = typeof cfg.axisDecimals === "number" ? cfg.axisDecimals : null;
+   245→  const compact = cfg.axisCompact !== false;
+   246→  const prefix = cfg.axisPrefix ?? "";
+   247→  const suffix = cfg.axisSuffix ?? "";
+   248→  if (fixed === null && cfg.axisCompact === undefined && prefix === "" && suffix === "") {
+   249→    return (v) => byPresentation(Number(v), presentation, currencySymbol);
+   250→  }
+   251→  return (v) => {
+   252→    const n = Number(v);
+   253→    let body: string;
+   254→    if (fixed !== null) {
+   255→      body = n.toLocaleString("en", {
+   256→        minimumFractionDigits: fixed,
+   257→        maximumFractionDigits: fixed,
+   258→      });
+   259→      if (presentation === "percent") body = `${body}%`;
+   260→      else if (presentation === "currency") body = `${currencyGlyph(currencySymbol)}${body}`;
+   261→    } else if (compact) {
+   262→      body = byPresentation(n, presentation, currencySymbol);
+   263→    } else {
+   264→      body = formatByPresentation(n, presentation, currencySymbol);
+   265→    }
+   266→    return `${prefix}${body}${suffix}`;
+   267→  };
+   268→}
+   269→
+   270→/**
+   271→ * Colour of series i: an explicit swatch wins, a lone series keeps the
+   272→ * house colour of its kind (champagne for rankings), a split reads the
+   273→ * calibrated palette round-robin.
+   274→ */
+   275→function seriesColorOf(
+   276→  t: TokenSet,
+   277→  cfg: ChartConfig,
+   278→  i: number,
+   279→  single: boolean,
+   280→  house = t.green,
+   281→): string {
+   282→  return resolveSeriesColor(
+   283→    cfg.seriesColors?.[i] ?? null,
+   284→    single ? house : t.palette[i % t.palette.length],
+   285→  );
+   286→}
+   287→
+   288→/** First conditional rule the value trips, resolved to a colour; null = none. */
+   289→function conditionalOf(value: number, rules?: ChartConditionalRule[]): string | null {
+   290→  if (!rules || rules.length === 0) return null;
+   291→  const rule = rules.find((r) =>
+   292→    r.direction === "above" ? value > r.threshold : value < r.threshold,
+   293→  );
+   294→  return rule ? resolveSeriesColor(rule.color, "") : null;
+   295→}
+   296→
+   297→/**
+   298→ * Per-datum conditional colouring (single-series charts): values that
+   299→ * trip a rule carry their own colour, the rest stay bare so the series
+   300→ * keeps its house dressing.
+   301→ */
+   302→function conditionalData(
+   303→  values: (number | null)[],
+   304→  rules?: ChartConditionalRule[],
+   305→): (number | null | { value: number | null; itemStyle: { color: string } })[] {
+   306→  if (!rules || rules.length === 0) return values;
+   307→  return values.map((v) => {
+   308→    const color = typeof v === "number" ? conditionalOf(v, rules) : null;
+   309→    return color ? { value: v, itemStyle: { color } } : v;
+   310→  });
+   311→}
+   312→
+   313→/** One dressed series — a spec entry, or the primary points in phase-4 silhouette. */
+   314→interface ChartFrame {
+   315→  name: string;
+   316→  values: (number | null)[];
+   317→  presentation?: NumericPresentation;
+   318→  currencySymbol?: string;
+   319→  axis: 0 | 1;
+   320→  sigma?: number[];
+   321→  count?: number[];
+   322→}
+   323→
+   324→/**
+   325→ * The multi-series chassis: the spec's series list when present, else the
+   326→ * primary points dressed as one series — the phase-4 look.
+   327→ */
+   328→function framesOf(spec: ChartSpec): ChartFrame[] {
+   329→  const series = spec.series ?? [];
+   330→  if (series.length > 0) {
+   331→    return series.map(
+   332→      (s): ChartFrame => ({
+   333→        name: s.name,
+   334→        values: s.values,
+   335→        presentation: s.presentation,
+   336→        currencySymbol: s.currencySymbol,
+   337→        axis: s.axis === 1 ? 1 : 0,
+   338→        sigma: s.sigma,
+   339→        count: s.count,
+   340→      }),
+   341→    );
+   342→  }
+   343→  return [
+   344→    {
+   345→      name: spec.yLabel,
+   346→      values: spec.points.map((p) => p.value),
+   347→      presentation: spec.yPresentation,
+   348→      currencySymbol: spec.yCurrencySymbol,
+   349→      axis: 0,
+   350→    },
+   351→  ];
+   352→}
+   353→
+   354→/** A quiet ruled annotation on one value axis. */
+   355→interface RefLineEntry {
+   356→  yAxis?: number;
+   357→  xAxis?: number;
+   358→  symbol: "none";
+   359→  lineStyle: { color: string; width: number; type: "solid" | "dashed"; opacity: number };
+   360→  label: {
+   361→    show: true;
+   362→    position: "insideEndTop";
+   363→    formatter: () => string;
+   364→    color: string;
+   365→    fontSize: number;
+   366→    fontFamily: string;
+   367→  };
+   368→}
+   369→
+   370→/** One end of a regression segment. */
+   371→interface TrendPoint {
+   372→  coord: [number, number];
+   373→  symbol: "none";
+   374→  lineStyle?: { color: string; width: number; type: [number, number]; opacity: number };
+   375→  label?: { show: false };
+   376→}
+   377→
+   378→/** A dashed regression segment ruled across the plot. */
+   379→type TrendPair = [TrendPoint, TrendPoint];
+   380→
+   381→/** Anything a series may rule onto the plate. */
+   382→type MarkEntry = RefLineEntry | TrendPair;
+   383→
+   384→/** A markLine payload — hairlines, never arrowheads. */
+   385→interface MarkLinePayload {
+   386→  symbol: "none";
+   387→  data: MarkEntry[];
+   388→}
+   389→
+   390→/**
+   391→ * Reference lines for one value axis (left by index 0, right by 1; hbar
+   392→ * rules across its value axis with xAxis entries). Each is a hairline
+   393→ * with its label set in the annotation voice.
+   394→ */
+   395→function refLinesFor(
+   396→  cfg: ChartConfig,
+   397→  axisIndex: number,
+   398→  t: TokenSet,
+   399→  formatter: (v: number) => string,
+   400→  dim: "yAxis" | "xAxis" = "yAxis",
+   401→): MarkLinePayload {
+   402→  const lines: ChartRefLine[] = (cfg.referenceLines ?? []).filter(
+   403→    (line) => (line.axis === "right" ? 1 : 0) === axisIndex,
+   404→  );
+   405→  const data = lines.map((line): RefLineEntry => {
+   406→    const entry: RefLineEntry = {
+   407→      symbol: "none",
+   408→      lineStyle: {
+   409→        color: resolveSeriesColor(line.color, t.gold),
+   410→        width: 1,
+   411→        type: line.dashed === false ? "solid" : "dashed",
+   412→        opacity: 0.75,
+   413→      },
+   414→      label: {
+   415→        show: true,
+   416→        position: "insideEndTop",
+   417→        formatter: () =>
+   418→          line.label ? `${line.label} · ${formatter(line.value)}` : formatter(line.value),
+   419→        color: t.muted,
+   420→        fontSize: 8.5,
+   421→        fontFamily: t.font,
+   422→      },
+   423→    };
+   424→    if (dim === "xAxis") entry.xAxis = line.value;
+   425→    else entry.yAxis = line.value;
+   426→    return entry;
+   427→  });
+   428→  return { symbol: "none", data };
+   429→}
+   430→
+   431→/** Least-squares fit over (x, y) pairs; null when it would degenerate. */
+   432→function leastSquares(pts: [number, number][]): { slope: number; intercept: number } | null {
+   433→  const n = pts.length;
+   434→  if (n < 3) return null;
+   435→  let sx = 0;
+   436→  let sy = 0;
+   437→  let sxx = 0;
+   438→  let sxy = 0;
+   439→  for (const [x, y] of pts) {
+   440→    sx += x;
+   441→    sy += y;
+   442→    sxx += x * x;
+   443→    sxy += x * y;
+   444→  }
+   445→  const denom = n * sxx - sx * sx;
+   446→  if (!Number.isFinite(denom) || denom === 0) return null;
+   447→  const slope = (n * sxy - sx * sy) / denom;
+   448→  const intercept = (sy - slope * sx) / n;
+   449→  if (!Number.isFinite(slope) || !Number.isFinite(intercept)) return null;
+   450→  return { slope, intercept };
+   451→}
+   452→
+   453→/**
+   454→ * A dashed least-squares regression over the series values (index as x),
+   455→ * quiet at 0.7 opacity. Null below three points or when the fit
+   456→ * degenerates.
+   457→ */
+   458→function trendFor(values: (number | null)[], t: TokenSet, color: string): TrendPair | null {
+   459→  const pts: [number, number][] = [];
+   460→  values.forEach((v, i) => {
+   461→    if (typeof v === "number" && Number.isFinite(v)) pts.push([i, v]);
+   462→  });
+   463→  const fit = leastSquares(pts);
+   464→  if (!fit) return null;
+   465→  const last = values.length - 1;
+   466→  const at = (i: number) => fit.intercept + fit.slope * i;
+   467→  return [
+   468→    {
+   469→      coord: [0, at(0)],
+   470→      symbol: "none",
+   471→      lineStyle: { color, width: 1.4, type: [5, 5], opacity: 0.7 },
+   472→      label: { show: false },
+   473→    },
+   474→    { coord: [last, at(last)], symbol: "none" },
+   475→  ];
+   476→}
+   477→
+   478→/** The markLine a series carries: reference hairlines and a regression, no arrowheads. */
+   479→function markLineOf(
+   480→  data: MarkEntry[],
+   481→  silent = false,
+   482→): { symbol: "none"; data: MarkEntry[]; silent?: boolean } | undefined {
+   483→  if (data.length === 0) return undefined;
+   484→  return { symbol: "none", data, ...(silent ? { silent: true } : {}) };
+   485→}
+   486→
+   487→/**
+   488→ * The house legend: small circles, muted captions, centred above or
+   489→ * below the plate. `extra.data` pins the entries so silent dressing
+   490→ * (confidence bands) stays out of the caption row.
+   491→ */
+   492→function legendOf(
+   493→  t: TokenSet,
+   494→  cfg: ChartConfig,
+   495→  show: boolean,
+   496→  extra?: { data?: string[] },
+   497→): {
+   498→  show: boolean;
+   499→  icon: string;
+   500→  itemWidth: number;
+   501→  itemHeight: number;
+   502→  itemGap: number;
+   503→  textStyle: { color: string; fontSize: number; fontFamily: string };
+   504→  top?: number;
+   505→  bottom?: number;
+   506→  left: string;
+   507→  data?: string[];
+   508→} {
+   509→  const position = cfg.legendPosition ?? "bottom";
+   510→  return {
+   511→    show,
+   512→    icon: "circle",
+   513→    itemWidth: 6,
+   514→    itemHeight: 6,
+   515→    itemGap: 12,
+   516→    textStyle: { color: t.muted, fontSize: 9.5, fontFamily: fontOf(t, cfg) },
+   517→    ...(position === "top" ? { top: 0 } : { bottom: 0 }),
+   518→    left: "center",
+   519→    ...(extra?.data ? { data: extra.data } : {}),
+   520→  };
+   521→}
+   522→
+   523→/** The tooltip's trigger per mode — the house unless the panel says otherwise. */
+   524→function tooltipModeOf(
+   525→  cfg: ChartConfig,
+   526→  house: "axis" | "item",
+   527→): { show: boolean; trigger: "axis" | "item" } {
+   528→  if (cfg.tooltipMode === "none") return { show: false, trigger: house };
+   529→  if (cfg.tooltipMode === "follow") return { show: true, trigger: "item" };
+   530→  if (cfg.tooltipMode === "crosshair") return { show: true, trigger: "axis" };
+   531→  return { show: true, trigger: house };
+   532→}
+   533→
+   534→/** The tooltip rows the house formatter reads (ECharts' own params are broader). */
+   535→interface TooltipRowParams {
+   536→  name: string;
+   537→  seriesIndex?: number;
+   538→  seriesName?: string;
+   539→  value: number | string | (number | string | null)[];
+   540→  marker?: string;
+   541→}
+   542→
+   543→/**
+   544→ * The multi-series tooltip: the category set as a caption, then one row
+   545→ * per series — its marker, its name, a middot, its figure in its own
+   546→ * presentation. Silent series (confidence dressing) stay off the card.
+   547→ */
+   548→function seriesTooltipFormatter(
+   549→  valueAt: (seriesIndex: number) => (v: number) => string,
+   550→  silent?: Set<number>,
+   551→  suffix = "",
+   552→): (params: unknown) => string {
+   553→  const hidden = silent ?? new Set<number>();
+   554→  return (params) => {
+   555→    const list = (Array.isArray(params) ? params : [params]) as TooltipRowParams[];
+   556→    const head = list.length > 0 && list[0].name ? `${list[0].name}<br/>` : "";
+   557→    const rows = list
+   558→      .filter((p) => !hidden.has(p.seriesIndex ?? -1))
+   559→      .map(
+   560→        (p) =>
+   561→          `${p.marker ?? ""} ${p.seriesName ?? ""} · ${valueAt(p.seriesIndex ?? 0)(Number(p.value))}`,
+   562→      )
+   563→      .join("<br/>");
+   564→    return `${head}${rows}${suffix}`;
+   565→  };
+   566→}
+   567→
+   568→/* ------------------------------------------------------------------ *
+   569→ * PHASE 7 — cross-filter dress: the highlight set + the tooltip's hint
+   570→ * ------------------------------------------------------------------ */
+   571→
+   572→/** The values cross-filtered on this chart's own field; null when quiet. */
+   573→function highlightSetOf(opts?: ChartThemeOpts): Set<string> | null {
+   574→  return opts?.highlight && opts.highlight.length > 0 ? new Set(opts.highlight) : null;
+   575→}
+   576→
+   577→/** The tooltip's one-line click affordance, as ready-to-append HTML. */
+   578→function hintHtml(opts: ChartThemeOpts | undefined, t: TokenSet): string {
+   579→  if (!opts?.clickHint) return "";
+   580→  return `<br/><span style="color:${t.muted};opacity:0.9;font-size:9.5px">${opts.clickHint}</span>`;
+   581→}
+   582→
+   583→/**
+   584→ * A single-series tooltip carrying the click hint — the shape the
+   585→ * valueFormatter could never take, so the hint can ride along.
+   586→ */
+   587→function itemTooltipFormatter(
+   588→  fmt: (v: unknown) => string,
+   589→  hint: string,
+   590→): (params: unknown) => string {
+   591→  return (params) => {
+   592→    const p = (Array.isArray(params) ? params[0] : params) as TooltipRowParams;
+   593→    const head = p.name ? `${p.name}<br/>` : "";
+   594→    return `${head}${p.marker ?? ""} ${p.seriesName ?? ""} · ${fmt(p.value)}${hint}`;
+   595→  };
+   596→}
+   597→
+   598→/** A bar-like series' data with conditional colouring and the cross-filter dress: non-matching points dim to a whisper. */
+   599→function dressedBarData(
+   600→  spec: ChartSpec,
+   601→  values: (number | null)[],
+   602→  conditional: ChartConditionalRule[] | undefined,
+   603→  hl: Set<string> | null,
+   604→): (number | null | { value: number | null; itemStyle: { color?: string; opacity?: number } })[] {
+   605→  const base = conditionalData(values, conditional);
+   606→  if (!hl) return base;
+   607→  return base.map((entry, i) => {
+   608→    const label = spec.points[i]?.label;
+   609→    if (label === undefined || hl.has(label)) return entry;
+   610→    if (typeof entry === "object" && entry !== null) {
+   611→      return { value: entry.value, itemStyle: { ...entry.itemStyle, opacity: 0.22 } };
+   612→    }
+   613→    return { value: entry as number | null, itemStyle: { opacity: 0.22 } };
+   614→  });
+   615→}
+   616→
+   617→/** A linear gradient the option system understands (no graphic imports). */
+   618→interface LinearGradientLike {
+   619→  type: "linear";
+   620→  x: number;
+   621→  y: number;
+   622→  x2: number;
+   623→  y2: number;
+   624→  colorStops: { offset: number; color: string }[];
+   625→}
+   626→
+   627→/** The bar's breath of colour: the base fading to 55% at the far end. */
+   628→function barGradientOf(base: string, horizontal: boolean): LinearGradientLike {
+   629→  return {
+   630→    type: "linear",
+   631→    x: 0,
+   632→    y: 0,
+   633→    x2: horizontal ? 1 : 0,
+   634→    y2: horizontal ? 0 : 1,
+   635→    colorStops: [
+   636→      { offset: 0, color: base },
+   637→      { offset: 1, color: toRgba(base, 0.55) },
+   638→    ],
+   639→  };
+   640→}
+   641→
+   642→/* ------------------------------------------------------------------ *
+   643→ * Shared tooltip chassis
+   644→ * ------------------------------------------------------------------ */
+   645→
+   646→function tooltipChassis(t: TokenSet) {
+   647→  return {
+   648→    backgroundColor: t.popover,
+   649→    borderColor: t.border,
+   650→    borderWidth: 1,
+   651→    padding: [7, 10] as [number, number],
+   652→    textStyle: { color: t.foreground, fontSize: 11, fontFamily: t.font },
+   653→    // Phase 7: tooltips must never stand between the reader's click and
+   654→    // the chart beneath it — cross-filtering depends on the click landing.
+   655→    extraCssText: "border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); pointer-events: none;",
+   656→  };
+   657→}
+   658→
+   659→export function buildBarOption(
+   660→  spec: ChartSpec,
+   661→  theme: Theme = "light",
+   662→  opts?: ChartThemeOpts,
+   663→): EChartsOption {
+   664→  const t = resolveTokens(theme, opts);
+   665→  const cfg = opts?.config ?? {};
+   666→  const hl = highlightSetOf(opts);
+   667→  const hint = hintHtml(opts, t);
+   668→  const frames = framesOf(spec);
+   669→  const multi = frames.length > 1;
+   670→  const single = !spec.colorField && frames.length <= 1;
+   671→  const horizontal = cfg.orientation === "horizontal";
+   672→  const kindDefaults = chartAxisDefaults("bar");
+   673→  const r = cfg.barRadius ?? 3;
+   674→  const labelPos = cfg.labelPosition ?? "outside";
+   675→
+   676→  const labels = horizontal
+   677→    ? spec.points.map((p) => shorten(p.label, 20))
+   678→    : spec.points.map((p) => p.label);
+   679→  const longest = spec.points.reduce((a, p) => Math.max(a, p.label.length), 0);
+   680→  const rotate = !horizontal && (labels.length > 7 || longest > 11) ? 24 : 0;
+   681→
+   682→  const primaryIdx = Math.max(0, frames.findIndex((f) => f.axis === 0));
+   683→  const primary = frames[primaryIdx];
+   684→  const valueFmt = axisNumberFormatter(cfg, primary.presentation, primary.currencySymbol);
+   685→  const y2Fmt = axisNumberFormatter(cfg, spec.y2Presentation, spec.y2CurrencySymbol);
+   686→
+   687→  const yLabels = cfg.showYAxisLabels ?? kindDefaults.yLabels;
+   688→  const xLabels = cfg.showXAxisLabels ?? kindDefaults.xLabels;
+   689→  const gridlines = cfg.showGridlines ?? kindDefaults.gridlines;
+   690→  const dual = spec.dualAxis === true && !horizontal;
+   691→
+   692→  const labelShow = spec.showLabels !== false && labels.length <= 6 && labelPos !== "none";
+   693→  const labelPositionValue =
+   694→    labelPos === "inside" ? (horizontal ? "insideRight" : "inside") : horizontal ? "right" : "top";
+   695→  const trend = cfg.showTrendLine
+   696→    ? trendFor(primary.values, t, single ? t.gold : seriesColorOf(t, cfg, primaryIdx, single))
+   697→    : null;
+   698→  const leftRefs = refLinesFor(cfg, 0, t, valueFmt);
+   699→  const rightRefs = refLinesFor(cfg, 1, t, y2Fmt);
+   700→  const rightIdx = dual ? frames.findIndex((f) => f.axis === 1) : -1;
+   701→
+   702→  const valueAxis = {
+   703→    type: "value" as const,
+   704→    axisLabel: yLabels
+   705→      ? {
+   706→          show: true,
+   707→          color: t.muted,
+   708→          fontSize: 9.5,
+   709→          fontFamily: fontOf(t, cfg),
+   710→          formatter: valueFmt,
+   711→        }
+   712→      : { show: false },
+   713→    splitLine: gridlines
+   714→      ? { show: true, lineStyle: { color: t.gridline } }
+   715→      : { show: false },
+   716→  };
+   717→  const secondaryAxis = {
+   718→    type: "value" as const,
+   719→    position: "right" as const,
+   720→    axisLabel: yLabels
+   721→      ? {
+   722→          show: true,
+   723→          color: t.muted,
+   724→          fontSize: 9.5,
+   725→          fontFamily: fontOf(t, cfg),
+   726→          formatter: y2Fmt,
+   727→        }
+   728→      : { show: false },
+   729→    splitLine: { show: false },
+   730→  };
+   731→  const categoryAxis = {
+   732→    type: "category" as const,
+   733→    data: labels,
+   734→    axisLine: { lineStyle: { color: t.border } },
+   735→    axisTick: { show: false },
+   736→    axisLabel: {
+   737→      show: xLabels,
+   738→      color: t.muted,
+   739→      fontSize: 10,
+   740→      fontFamily: fontOf(t, cfg),
+   741→      interval: 0,
+   742→      rotate,
+   743→      hideOverlap: true,
+   744→      formatter: (v: string) => shorten(v, rotate > 0 ? 16 : 13),
+   745→    },
+   746→  };
+   747→  const categoryAxisH = {
+   748→    type: "category" as const,
+   749→    data: labels,
+   750→    axisLine: { lineStyle: { color: t.border } },
+   751→    axisTick: { show: false },
+   752→    axisLabel: {
+   753→      show: xLabels,
+   754→      color: t.muted,
+   755→      fontSize: 10,
+   756→      fontFamily: fontOf(t, cfg),
+   757→      interval: 0,
+   758→    },
+   759→  };
+   760→
+   761→  const series: BarSeriesOption[] = frames.map((f, i): BarSeriesOption => {
+   762→    const color = seriesColorOf(t, cfg, i, single);
+   763→    const markData: MarkEntry[] = [];
+   764→    if (i === primaryIdx) markData.push(...leftRefs.data, ...(trend ? [trend] : []));
+   765→    if (i === rightIdx) markData.push(...rightRefs.data);
+   766→    const mark = markLineOf(markData);
+   767→    return {
+   768→      type: "bar",
+   769→      name: f.name,
+   770→      data: dressedBarData(spec, f.values, multi ? undefined : cfg.conditional, hl),
+   771→      itemStyle: {
+   772→        ...(cfg.barGradient ? { color: barGradientOf(color, horizontal) } : { color }),
+   773→        borderRadius: horizontal ? [0, r, r, 0] : [r, r, 0, 0],
+   774→      },
+   775→      emphasis: { itemStyle: { color: t.gold } },
+   776→      barMaxWidth: horizontal ? 14 : 26,
+   777→      ...(cfg.barGapPct !== undefined ? { barGap: `${cfg.barGapPct}%` } : {}),
+   778→      ...(cfg.barCategoryGapPct !== undefined
+   779→        ? { barCategoryGap: `${cfg.barCategoryGapPct}%` }
+   780→        : {}),
+   781→      ...(spec.stack && frames.length >= 2 ? { stack: "total" } : {}),
+   782→      ...(dual && f.axis === 1 ? { yAxisIndex: 1 } : {}),
+   783→      label: {
+   784→        show: labelShow,
+   785→        position: labelPositionValue,
+   786→        color: labelPos === "inside" ? "rgba(255,254,250,0.92)" : t.muted,
+   787→        fontSize: labelSizeOf(cfg),
+   788→        fontFamily: fontOf(t, cfg),
+   789→        formatter: ({ value }) =>
+   790→          byPresentation(Number(value), f.presentation, f.currencySymbol),
+   791→      },
+   792→      ...(mark ? { markLine: mark } : {}),
+   793→    };
+   794→  });
+   795→
+   796→  const mode = tooltipModeOf(cfg, "axis");
+   797→  const tooltipFormatter = multi
+   798→    ? seriesTooltipFormatter(
+   799→        (idx) => (v: number) =>
+   800→          byPresentation(v, frames[idx]?.presentation, frames[idx]?.currencySymbol),
+   801→        undefined,
+   802→        hint,
+   803→      )
+   804→    : hint
+   805→      ? itemTooltipFormatter(
+   806→          (v: unknown) => byPresentation(Number(v), primary.presentation, primary.currencySymbol),
+   807→          hint,
+   808→        )
+   809→      : undefined;
+   810→  const tooltipValueFormatter = (v: unknown): string =>
+   811→    byPresentation(Number(v), primary.presentation, primary.currencySymbol);
+   812→
+   813→  const legendPosition = cfg.legendPosition ?? "bottom";
+   814→  const legendVisible = multi && legendPosition !== "none";
+   815→  const gridTop = horizontal ? 6 : 24;
+   816→  const gridBottom = horizontal ? 6 : 8;
+   817→
+   818→  return {
+   819→    grid: {
+   820→      left: 8,
+   821→      right: horizontal && labelShow && labelPos === "outside" ? 52 : 8,
+   822→      top: legendVisible && legendPosition === "top" ? Math.max(gridTop, 30) : gridTop,
+   823→      bottom: legendVisible && legendPosition === "bottom" ? Math.max(gridBottom, 30) : gridBottom,
+   824→      containLabel: true,
+   825→    },
+   826→    ...(legendVisible ? { legend: legendOf(t, cfg, true) } : {}),
+   827→    tooltip: {
+   828→      trigger: mode.trigger,
+   829→      axisPointer:
+   830→        mode.trigger === "axis"
+   831→          ? {
+   832→              type: "shadow",
+   833→              shadowStyle: { color: toRgba(t.foreground, 0.05) },
+   834→            }
+   835→          : undefined,
+   836→      ...tooltipChassis(t),
+   837→      ...(mode.show ? {} : { show: false }),
+   838→      formatter: tooltipFormatter,
+   839→      valueFormatter: tooltipFormatter ? undefined : tooltipValueFormatter,
+   840→    },
+   841→    xAxis: horizontal ? valueAxis : categoryAxis,
+   842→    yAxis: horizontal ? categoryAxisH : dual ? [valueAxis, secondaryAxis] : valueAxis,
+   843→    series,
+   844→    animationDuration: 550,
+   845→  };
+   846→}
+   847→
+   848→export function buildLineOption(
+   849→  spec: ChartSpec,
+   850→  theme: Theme = "light",
+   851→  opts?: ChartThemeOpts,
+   852→): EChartsOption {
+   853→  return lineAreaOption("line", spec, theme, opts);
+   854→}
+   855→
+   856→/** Filled trend: the line chart's skeleton beneath a breath of forest fill. */
+   857→export function buildAreaOption(
+   858→  spec: ChartSpec,
+   859→  theme: Theme = "light",
+   860→  opts?: ChartThemeOpts,
+   861→): EChartsOption {
+   862→  return lineAreaOption("area", spec, theme, opts);
+   863→}
+   864→
+   865→/** A line series plus the dressing its tooltip needs. */
+   866→interface LineEntry {
+   867→  option: LineSeriesOption | ScatterSeriesOption;
+   868→  name: string;
+   869→  fmt: (v: number) => string;
+   870→  silent: boolean;
+   871→}
+   872→
+   873→/** The shared skeleton of the trend charts — a line, or a line beneath a breath of fill. */
+   874→function lineAreaOption(
+   875→  kind: "line" | "area",
+   876→  spec: ChartSpec,
+   877→  theme: Theme,
+   878→  opts?: ChartThemeOpts,
+   879→): EChartsOption {
+   880→  const t = resolveTokens(theme, opts);
+   881→  const cfg = opts?.config ?? {};
+   882→  const hl = highlightSetOf(opts);
+   883→  const hint = hintHtml(opts, t);
+   884→  const frames = framesOf(spec);
+   885→  const multi = frames.length > 1;
+   886→  const single = !spec.colorField && frames.length <= 1;
+   887→  const kindDefaults = chartAxisDefaults("line");
+   888→
+   889→  const labels = spec.points.map((p) => pointLabel(p.label));
+   890→  const primaryIdx = Math.max(0, frames.findIndex((f) => f.axis === 0));
+   891→  const primary = frames[primaryIdx];
+   892→  const valueFmt = axisNumberFormatter(cfg, primary.presentation, primary.currencySymbol);
+   893→  const y2Fmt = axisNumberFormatter(cfg, spec.y2Presentation, spec.y2CurrencySymbol);
+   894→
+   895→  const yLabels = cfg.showYAxisLabels ?? kindDefaults.yLabels;
+   896→  const xLabels = cfg.showXAxisLabels ?? kindDefaults.xLabels;
+   897→  const gridlines = cfg.showGridlines ?? kindDefaults.gridlines;
+   898→  const dual = spec.dualAxis === true;
+   899→
+   900→  const fill = cfg.areaOpacity ?? (kind === "area" ? 0.14 : 0.06);
+   901→  const labelShow = spec.showLabels === true && spec.points.length <= 20;
+   902→  const leftRefs = refLinesFor(cfg, 0, t, valueFmt);
+   903→  const rightRefs = refLinesFor(cfg, 1, t, y2Fmt);
+   904→  const rightIdx = dual ? frames.findIndex((f) => f.axis === 1) : -1;
+   905→
+   906→  const entries: LineEntry[] = [];
+   907→  frames.forEach((f, i) => {
+   908→    const color = seriesColorOf(t, cfg, i, single);
+   909→    // Cross-filter dress: a split series the reader has not chosen dims to a whisper.
+   910→    const dimmed = hl !== null && spec.colorField !== undefined && !hl.has(f.name);
+   911→    const markData: MarkEntry[] = [];
+   912→    if (i === primaryIdx) markData.push(...leftRefs.data);
+   913→    if (i === rightIdx) markData.push(...rightRefs.data);
+   914→    if (cfg.showTrendLine) {
+   915→      const trend = trendFor(f.values, t, single ? t.gold : color);
+   916→      if (trend) markData.push(trend);
+   917→    }
+   918→    const mark = markLineOf(markData);
+   919→    entries.push({
+   920→      name: f.name,
+   921→      fmt: (v: number) => byPresentation(v, f.presentation, f.currencySymbol),
+   922→      silent: false,
+   923→      option: {
+   924→        type: "line",
+   925→        name: f.name,
+   926→        data: f.values,
+   927→        showSymbol: cfg.showMarkers === true,
+   928→        ...(cfg.showMarkers === true ? { symbolSize: cfg.markerSize ?? 5 } : {}),
+   929→        smooth: cfg.curved === false ? 0 : 0.2,
+   930→        lineStyle: {
+   931→          width: cfg.lineThickness ?? 1.6,
+   932→          color,
+   933→          ...(cfg.dashed ? { type: [5, 5] } : {}),
+   934→          ...(dimmed ? { opacity: 0.2 } : {}),
+   935→        },
+   936→        itemStyle: { color, ...(dimmed ? { opacity: 0.25 } : {}) },
+   937→        emphasis: { lineStyle: { color: t.gold, width: 2 } },
+   938→        ...(fill > 0 ? { areaStyle: { color: toRgba(color, dimmed ? fill * 0.25 : fill) } } : {}),
+   939→        ...(spec.stack && frames.length >= 2 ? { stack: "total" } : {}),
+   940→        ...(dual && f.axis === 1 ? { yAxisIndex: 1 } : {}),
+   941→        label: labelShow
+   942→          ? {
+   943→              show: true,
+   944→              position: "top",
+   945→              color: t.muted,
+   946→              fontSize: labelSizeOf(cfg),
+   947→              fontFamily: fontOf(t, cfg),
+   948→              formatter: ({ value }) =>
+   949→                byPresentation(Number(value), f.presentation, f.currencySymbol),
+   950→            }
+   951→          : undefined,
+   952→        ...(mark ? { markLine: mark } : {}),
+   953→      },
+   954→    });
+   955→  });
+   956→
+   957→  // The ±95% champagne band around an averaging series — two silent
+   958→  // stacked lines: a transparent floor and the band riding on it.
+   959→  const sigma = primary.sigma;
+   960→  const count = primary.count;
+   961→  if (cfg.confidenceBand && sigma && count) {
+   962→    const lower: (number | null)[] = [];
+   963→    const band: (number | null)[] = [];
+   964→    primary.values.forEach((v, i) => {
+   965→      const sd = sigma[i];
+   966→      const n = count[i];
+   967→      let half: number | null = null;
+   968→      if (
+   969→        typeof v === "number" &&
+   970→        typeof sd === "number" &&
+   971→        Number.isFinite(sd) &&
+   972→        typeof n === "number" &&
+   973→        n > 0
+   974→      ) {
+   975→        half = (1.96 * sd) / Math.sqrt(n);
+   976→      }
+   977→      const mean = typeof v === "number" ? v : null;
+   978→      lower.push(mean !== null && half !== null ? mean - half : null);
+   979→      band.push(half === null ? null : 2 * half);
+   980→    });
+   981→    const bandColor = seriesColorOf(t, cfg, primaryIdx, single);
+   982→    const floor: LineSeriesOption = {
+   983→      type: "line",
+   984→      name: "",
+   985→      data: lower,
+   986→      stack: "__confidence",
+   987→      showSymbol: false,
+   988→      smooth: 0,
+   989→      silent: true,
+   990→      tooltip: { show: false },
+   991→      emphasis: { disabled: true },
+   992→      lineStyle: { color: toRgba(bandColor, 0), opacity: 0 },
+   993→      itemStyle: { color: toRgba(bandColor, 0) },
+   994→      areaStyle: { color: "rgba(0,0,0,0)" },
+   995→    };
+   996→    const breadth: LineSeriesOption = {
+   997→      type: "line",
+   998→      name: "",
+   999→      data: band,
+  1000→      stack: "__confidence",
+  1001→      showSymbol: false,
+  1002→      smooth: 0,
+  1003→      silent: true,
+  1004→      tooltip: { show: false },
+  1005→      emphasis: { disabled: true },
+  1006→      lineStyle: { color: toRgba(bandColor, 0), opacity: 0 },
+  1007→      itemStyle: { color: toRgba(bandColor, 0) },
+  1008→      areaStyle: { color: toRgba(t.gold, 0.1) },
+  1009→    };
+  1010→    entries.splice(primaryIdx + 1, 0, {
+  1011→      name: "",
+  1012→      fmt: () => "",
+  1013→      silent: true,
+  1014→      option: floor,
+  1015→    });
+  1016→    entries.splice(primaryIdx + 2, 0, {
+  1017→      name: "",
+  1018→      fmt: () => "",
+  1019→      silent: true,
+  1020→      option: breadth,
+  1021→    });
+  1022→  }
+  1023→
+  1024→  const valueAxis: YAxisComponentOption = {
+  1025→    type: "value",
+  1026→    axisLabel: {
+  1027→      show: yLabels,
+  1028→      color: t.muted,
+  1029→      fontSize: 9.5,
+  1030→      fontFamily: fontOf(t, cfg),
+  1031→      formatter: valueFmt,
+  1032→    },
+  1033→    splitLine: gridlines
+  1034→      ? { show: true, lineStyle: { color: t.gridline } }
+  1035→      : { show: false },
+  1036→  };
+  1037→  const secondaryAxis: YAxisComponentOption = {
+  1038→    type: "value",
+  1039→    position: "right",
+  1040→    axisLabel: {
+  1041→      show: yLabels,
+  1042→      color: t.muted,
+  1043→      fontSize: 9.5,
+  1044→      fontFamily: fontOf(t, cfg),
+  1045→      formatter: y2Fmt,
+  1046→    },
+  1047→    splitLine: { show: false },
+  1048→  };
+  1049→  const xAxis: XAxisComponentOption = {
+  1050→    type: "category",
+  1051→    boundaryGap: false,
+  1052→    data: labels,
+  1053→    axisLine: { lineStyle: { color: t.border } },
+  1054→    axisTick: { show: false },
+  1055→    axisLabel: {
+  1056→      show: xLabels,
+  1057→      color: t.muted,
+  1058→      fontSize: 10,
+  1059→      fontFamily: fontOf(t, cfg),
+  1060→      interval: labels.length > 20 ? "auto" : 0,
+  1061→      hideOverlap: true,
+  1062→      rotate: labels.length > 24 ? 30 : 0,
+  1063→      formatter: (v: string) => shorten(v, 7),
+  1064→    },
+  1065→  };
+  1066→
+  1067→  const mode = tooltipModeOf(cfg, "axis");
+  1068→
+  1069→  /*
+  1070→   * The click-catchers: a hairline stroke is all but impossible to hit at
+  1071→   * reading zoom, so an interactive line rides invisible markers on its
+  1072→   * own points — clicks land within a hand's width of a period, and the
+  1073→   * drill answers. They stay off the tooltip card and the legend, and
+  1074→   * never dress themselves.
+  1075→   */
+  1076→  if (hint && kind === "line") {
+  1077→    const catcherSize = spec.points.length > 60 ? 8 : 13;
+  1078→    frames.forEach((f) => {
+  1079→      entries.push({
+  1080→        name: "",
+  1081→        fmt: () => "",
+  1082→        silent: true,
+  1083→        option: {
+  1084→          type: "scatter",
+  1085→          name: f.name,
+  1086→          data: f.values.map((v, i) => [i, v]),
+  1087→          symbol: "circle",
+  1088→          symbolSize: catcherSize,
+  1089→          itemStyle: { opacity: 0 },
+  1090→          emphasis: { disabled: true },
+  1091→          tooltip: { show: false },
+  1092→          z: 3,
+  1093→        },
+  1094→      });
+  1095→    });
+  1096→  }
+  1097→
+  1098→  const silentIdx = new Set(
+  1099→    entries.map((e, i) => (e.silent ? i : -1)).filter((i) => i >= 0),
+  1100→  );
+  1101→  const tooltipFormatter =
+  1102→    entries.length > 1
+  1103→      ? seriesTooltipFormatter((idx) => entries[idx]?.fmt ?? valueFmt, silentIdx, hint)
+  1104→      : hint
+  1105→        ? itemTooltipFormatter((v: unknown) => byPresentation(Number(v), primary.presentation, primary.currencySymbol), hint)
+  1106→        : undefined;
+  1107→  const tooltipValueFormatter = (v: unknown): string =>
+  1108→    byPresentation(Number(v), primary.presentation, primary.currencySymbol);
+  1109→
+  1110→  const legendPosition = cfg.legendPosition ?? "bottom";
+  1111→  const legendVisible = multi && legendPosition !== "none";
+  1112→  const legendData = entries.some((e) => e.silent)
+  1113→    ? entries.filter((e) => !e.silent).map((e) => e.name)
+  1114→    : undefined;
+  1115→
+  1116→  return {
+  1117→    grid: {
+  1118→      left: 8,
+  1119→      right: 16,
+  1120→      top: legendVisible && legendPosition === "top" ? 30 : 22,
+  1121→      bottom: legendVisible && legendPosition === "bottom" ? 30 : 8,
+  1122→      containLabel: true,
+  1123→    },
+  1124→    ...(legendVisible
+  1125→      ? { legend: legendOf(t, cfg, true, legendData ? { data: legendData } : undefined) }
+  1126→      : {}),
+  1127→    tooltip: {
+  1128→      trigger: mode.trigger,
+  1129→      axisPointer:
+  1130→        mode.trigger === "axis"
+  1131→          ? { type: "line", lineStyle: { color: t.gold, width: 1, opacity: 0.6 } }
+  1132→          : undefined,
+  1133→      ...tooltipChassis(t),
+  1134→      ...(mode.show ? {} : { show: false }),
+  1135→      formatter: tooltipFormatter,
+  1136→      valueFormatter: tooltipFormatter ? undefined : tooltipValueFormatter,
+  1137→    },
+  1138→    xAxis,
+  1139→    yAxis: dual ? [valueAxis, secondaryAxis] : valueAxis,
+  1140→    series: entries.map((e) => e.option),
+  1141→    animationDuration: 700,
+  1142→  };
+  1143→}
+  1144→
+  1145→export function buildDonutOption(
+  1146→  spec: ChartSpec,
+  1147→  theme: Theme = "light",
+  1148→  opts?: ChartThemeOpts,
+  1149→): EChartsOption {
+  1150→  const t = resolveTokens(theme, opts);
+  1151→  const cfg = opts?.config ?? {};
+  1152→  const hl = highlightSetOf(opts);
+  1153→  const hint = hintHtml(opts, t);
+  1154→  const legendShow = (cfg.legendPosition ?? "bottom") !== "none" && spec.showLegend !== false;
+  1155→  const labelPos = cfg.labelPosition;
+  1156→  return {
+  1157→    tooltip: {
+  1158→      trigger: "item",
+  1159→      ...tooltipChassis(t),
+  1160→      formatter: (p) => {
+  1161→        const { name, value, percent } = p as { name: string; value: number; percent: number };
+  1162→        const body = byPresentation(Number(value), spec.yPresentation, spec.yCurrencySymbol);
+  1163→        return `${name}: ${body} · ${Math.round(percent * 10) / 10}%${hint}`;
+  1164→      },
+  1165→    },
+  1166→    legend: legendOf(t, cfg, legendShow),
+  1167→    series: [
+  1168→      {
+  1169→        type: "pie",
+  1170→        radius: ["62%", "86%"],
+  1171→        center: ["50%", "44%"],
+  1172→        data: spec.points.map((p, i) => ({
+  1173→          name: p.label,
+  1174→          value: p.value,
+  1175→          itemStyle: {
+  1176→            color: conditionalOf(p.value, cfg.conditional) ?? t.palette[i % t.palette.length],
+  1177→            ...(hl !== null && !hl.has(p.label) ? { opacity: 0.22 } : {}),
+  1178→          },
+  1179→        })),
+  1180→        label:
+  1181→          labelPos === "outside"
+  1182→            ? {
+  1183→                show: true,
+  1184→                position: "outside",
+  1185→                formatter: (p) => {
+  1186→                  const { name, percent } = p as { name: string; percent: number };
+  1187→                  return `${name} ${Math.round(percent * 10) / 10}%`;
+  1188→                },
+  1189→                color: t.muted,
+  1190→                fontSize: labelSizeOf(cfg),
+  1191→                fontFamily: fontOf(t, cfg),
+  1192→                overflow: "truncate",
+  1193→              }
+  1194→            : labelPos === "inside"
+  1195→              ? {
+  1196→                  show: true,
+  1197→                  position: "inside",
+  1198→                  formatter: (p) => {
+  1199→                    const { percent } = p as { percent: number };
+  1200→                    return `${Math.round(percent * 10) / 10}%`;
+  1201→                  },
+  1202→                  color: "#FFFEFA",
+  1203→                  fontSize: labelSizeOf(cfg),
+  1204→                  fontFamily: fontOf(t, cfg),
+  1205→                }
+  1206→              : { show: false },
+  1207→        ...(labelPos === "outside"
+  1208→          ? { labelLine: { show: true, length: 6, length2: 8, lineStyle: { color: t.border } } }
+  1209→          : labelPos === "inside"
+  1210→            ? { labelLine: { show: false } }
+  1211→            : {}),
+  1212→        emphasis: { scale: true, scaleSize: 3 },
+  1213→      },
+  1214→    ],
+  1215→    animationDuration: 550,
+  1216→  };
+  1217→}
+  1218→
+  1219→/** Full pie — the donut's proportions without the hole, legend by request. */
+  1220→export function buildPieOption(
+  1221→  spec: ChartSpec,
+  1222→  theme: Theme = "light",
+  1223→  opts?: ChartThemeOpts,
+  1224→): EChartsOption {
+  1225→  const t = resolveTokens(theme, opts);
+  1226→  const cfg = opts?.config ?? {};
+  1227→  const hl = highlightSetOf(opts);
+  1228→  const hint = hintHtml(opts, t);
+  1229→  const legendShow = (cfg.legendPosition ?? "bottom") !== "none" && spec.showLegend !== false;
+  1230→  const labelPos = cfg.labelPosition;
+  1231→  return {
+  1232→    tooltip: {
+  1233→      trigger: "item",
+  1234→      ...tooltipChassis(t),
+  1235→      formatter: (p) => {
+  1236→        const { name, value, percent } = p as { name: string; value: number; percent: number };
+  1237→        const body = byPresentation(Number(value), spec.yPresentation, spec.yCurrencySymbol);
+  1238→        return `${name}: ${body} · ${Math.round(percent * 10) / 10}%${hint}`;
+  1239→      },
+  1240→    },
+  1241→    legend: legendOf(t, cfg, legendShow),
+  1242→    series: [
+  1243→      {
+  1244→        type: "pie",
+  1245→        radius: "72%",
+  1246→        center: ["50%", "44%"],
+  1247→        data: spec.points.map((p, i) => ({
+  1248→          name: p.label,
+  1249→          value: p.value,
+  1250→          itemStyle: {
+  1251→            color: conditionalOf(p.value, cfg.conditional) ?? t.palette[i % t.palette.length],
+  1252→            ...(hl !== null && !hl.has(p.label) ? { opacity: 0.22 } : {}),
+  1253→          },
+  1254→        })),
+  1255→        label:
+  1256→          labelPos === "outside"
+  1257→            ? {
+  1258→                show: true,
+  1259→                position: "outside",
+  1260→                formatter: (p) => {
+  1261→                  const { name, percent } = p as { name: string; percent: number };
+  1262→                  return `${name} ${Math.round(percent * 10) / 10}%`;
+  1263→                },
+  1264→                color: t.muted,
+  1265→                fontSize: labelSizeOf(cfg),
+  1266→                fontFamily: fontOf(t, cfg),
+  1267→                overflow: "truncate",
+  1268→              }
+  1269→            : labelPos === "inside"
+  1270→              ? {
+  1271→                  show: true,
+  1272→                  position: "inside",
+  1273→                  formatter: (p) => {
+  1274→                    const { percent } = p as { percent: number };
+  1275→                    return `${Math.round(percent * 10) / 10}%`;
+  1276→                  },
+  1277→                  color: "#FFFEFA",
+  1278→                  fontSize: labelSizeOf(cfg),
+  1279→                  fontFamily: fontOf(t, cfg),
+  1280→                }
+  1281→              : { show: false },
+  1282→        ...(labelPos === "outside"
+  1283→          ? { labelLine: { show: true, length: 6, length2: 8, lineStyle: { color: t.border } } }
+  1284→          : labelPos === "inside"
+  1285→            ? { labelLine: { show: false } }
+  1286→            : {}),
+  1287→        emphasis: { scale: true, scaleSize: 3 },
+  1288→      },
+  1289→    ],
+  1290→    animationDuration: 550,
+  1291→  };
+  1292→}
+  1293→
+  1294→/**
+  1295→ * Top-N ranking: horizontal champagne bars, the leader at the top,
+  1296→ * values set in tabular numerals at the right of each bar.
+  1297→ */
+  1298→export function buildHBarOption(
+  1299→  spec: ChartSpec,
+  1300→  theme: Theme = "light",
+  1301→  opts?: ChartThemeOpts,
+  1302→): EChartsOption {
+  1303→  const t = resolveTokens(theme, opts);
+  1304→  const cfg = opts?.config ?? {};
+  1305→  const hl = highlightSetOf(opts);
+  1306→  const hint = hintHtml(opts, t);
+  1307→  const frames = framesOf(spec);
+  1308→  const multi = frames.length > 1;
+  1309→  const single = !spec.colorField && frames.length <= 1;
+  1310→  const kindDefaults = chartAxisDefaults("hbar");
+  1311→  const r = cfg.barRadius ?? 3;
+  1312→  const labelPos = cfg.labelPosition ?? "outside";
+  1313→
+  1314→  const ranked = [...spec.points].reverse(); // largest ends up on top
+  1315→  const labels = ranked.map((p) => shorten(p.label, 20));
+  1316→  const rankedSpec = { ...spec, points: ranked };
+  1317→  const rankedFrames = frames.map((f): ChartFrame => ({ ...f, values: [...f.values].reverse() }));
+  1318→  const primary = rankedFrames[0];
+  1319→  const valueFmt = axisNumberFormatter(cfg, primary.presentation, primary.currencySymbol);
+  1320→
+  1321→  // The value axis rides x; its label flag is the panel's "value axis" switch.
+  1322→  const valueLabels = cfg.showYAxisLabels ?? kindDefaults.xLabels;
+  1323→  const categoryLabels = cfg.showXAxisLabels ?? kindDefaults.yLabels;
+  1324→  const gridlines = cfg.showGridlines ?? kindDefaults.gridlines;
+  1325→
+  1326→  const labelShow = spec.showLabels !== false && labelPos !== "none";
+  1327→  const refs = refLinesFor(cfg, 0, t, valueFmt, "xAxis");
+  1328→
+  1329→  const series: BarSeriesOption[] = rankedFrames.map((f, i): BarSeriesOption => {
+  1330→    const color = seriesColorOf(t, cfg, i, single, t.gold);
+  1331→    const mark = i === 0 ? markLineOf([...refs.data]) : undefined;
+  1332→    return {
+  1333→      type: "bar",
+  1334→      name: f.name,
+  1335→      data: dressedBarData(rankedSpec, f.values, multi ? undefined : cfg.conditional, hl),
+  1336→      itemStyle: {
+  1337→        ...(cfg.barGradient ? { color: barGradientOf(color, true) } : { color }),
+  1338→        borderRadius: [0, r, r, 0],
+  1339→      },
+  1340→      emphasis: { itemStyle: { color: t.green } },
+  1341→      barMaxWidth: 14,
+  1342→      ...(cfg.barGapPct !== undefined ? { barGap: `${cfg.barGapPct}%` } : {}),
+  1343→      ...(cfg.barCategoryGapPct !== undefined
+  1344→        ? { barCategoryGap: `${cfg.barCategoryGapPct}%` }
+  1345→        : {}),
+  1346→      ...(multi && spec.stack ? { stack: "total" } : {}),
+  1347→      label: {
+  1348→        show: labelShow,
+  1349→        position: labelPos === "inside" ? "insideRight" : "right",
+  1350→        color: labelPos === "inside" ? "rgba(255,254,250,0.92)" : t.muted,
+  1351→        fontSize: cfg.labelFontSize ?? 9,
+  1352→        fontFamily: fontOf(t, cfg),
+  1353→        formatter: ({ value }) =>
+  1354→          byPresentation(Number(value), f.presentation, f.currencySymbol),
+  1355→      },
+  1356→      ...(mark ? { markLine: mark } : {}),
+  1357→    };
+  1358→  });
+  1359→
+  1360→  const mode = tooltipModeOf(cfg, "item");
+  1361→  const tooltipFormatter = multi
+  1362→    ? seriesTooltipFormatter(
+  1363→        (idx) => (v: number) =>
+  1364→          byPresentation(v, rankedFrames[idx]?.presentation, rankedFrames[idx]?.currencySymbol),
+  1365→        undefined,
+  1366→        hint,
+  1367→      )
+  1368→    : hint
+  1369→      ? itemTooltipFormatter((v: unknown) => byPresentation(Number(v), primary.presentation, primary.currencySymbol), hint)
+  1370→      : undefined;
+  1371→  const tooltipValueFormatter = (v: unknown): string =>
+  1372→    byPresentation(Number(v), primary.presentation, primary.currencySymbol);
+  1373→
+  1374→  const legendPosition = cfg.legendPosition ?? "bottom";
+  1375→  const legendVisible = multi && legendPosition !== "none";
+  1376→
+  1377→  return {
+  1378→    grid: {
+  1379→      left: 8,
+  1380→      right: 52,
+  1381→      top: legendVisible && legendPosition === "top" ? 30 : 6,
+  1382→      bottom: legendVisible && legendPosition === "bottom" ? 30 : 6,
+  1383→      containLabel: true,
+  1384→    },
+  1385→    ...(legendVisible ? { legend: legendOf(t, cfg, true) } : {}),
+  1386→    tooltip: {
+  1387→      trigger: mode.trigger,
+  1388→      axisPointer:
+  1389→        mode.trigger === "axis"
+  1390→          ? {
+  1391→              type: "shadow",
+  1392→              shadowStyle: { color: toRgba(t.foreground, 0.05) },
+  1393→            }
+  1394→          : undefined,
+  1395→      ...tooltipChassis(t),
+  1396→      ...(mode.show ? {} : { show: false }),
+  1397→      formatter: tooltipFormatter,
+  1398→      valueFormatter: tooltipFormatter ? undefined : tooltipValueFormatter,
+  1399→    },
+  1400→    xAxis: {
+  1401→      type: "value",
+  1402→      axisLabel: valueLabels
+  1403→        ? {
+  1404→            show: true,
+  1405→            color: t.muted,
+  1406→            fontSize: 9.5,
+  1407→            fontFamily: fontOf(t, cfg),
+  1408→            formatter: valueFmt,
+  1409→          }
+  1410→        : { show: false },
+  1411→      splitLine: gridlines
+  1412→        ? { show: true, lineStyle: { color: t.gridline } }
+  1413→        : { show: false },
+  1414→      axisLine: { show: false },
+  1415→      axisTick: { show: false },
+  1416→    },
+  1417→    yAxis: {
+  1418→      type: "category",
+  1419→      data: labels,
+  1420→      axisLine: { lineStyle: { color: t.border } },
+  1421→      axisTick: { show: false },
+  1422→      axisLabel: {
+  1423→        show: categoryLabels,
+  1424→        color: t.muted,
+  1425→        fontSize: 10,
+  1426→        fontFamily: fontOf(t, cfg),
+  1427→        interval: 0,
+  1428→      },
+  1429→    },
+  1430→    series,
+  1431→    animationDuration: 550,
+  1432→  };
+  1433→}
+  1434→
+  1435→/** Correlation scatter: two value axes, translucent forest points. */
+  1436→export function buildScatterOption(
+  1437→  spec: ChartSpec,
+  1438→  theme: Theme = "light",
+  1439→  opts?: ChartThemeOpts,
+  1440→): EChartsOption {
+  1441→  const t = resolveTokens(theme, opts);
+  1442→  const cfg = opts?.config ?? {};
+  1443→  const xy = spec.xy ?? [];
+  1444→  const sized = xy.some((p) => typeof p.size === "number" && Number.isFinite(p.size));
+  1445→  const kindDefaults = chartAxisDefaults("scatter");
+  1446→  const xLabels = cfg.showXAxisLabels ?? kindDefaults.xLabels;
+  1447→  const yLabels = cfg.showYAxisLabels ?? kindDefaults.yLabels;
+  1448→  const gridlines = cfg.showGridlines ?? kindDefaults.gridlines;
+  1449→  const xFmt = axisNumberFormatter(cfg, spec.xPresentation, spec.xCurrencySymbol);
+  1450→  const yFmt = axisNumberFormatter(cfg, spec.yPresentation, spec.yCurrencySymbol);
+  1451→  const mode = tooltipModeOf(cfg, "item");
+  1452→
+  1453→  // Annotations ruled onto the plate: y-axis reference hairlines and a
+  1454→  // dashed champagne regression across the cloud.
+  1455→  const markData: MarkEntry[] = [...refLinesFor(cfg, 0, t, yFmt).data];
+  1456→  if (cfg.showTrendLine) {
+  1457→    const pts = xy
+  1458→      .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+  1459→      .map((p): [number, number] => [p.x, p.y]);
+  1460→    const fit = leastSquares(pts);
+  1461→    if (fit) {
+  1462→      const xs = pts.map((p) => p[0]);
+  1463→      const lo = Math.min(...xs);
+  1464→      const hi = Math.max(...xs);
+  1465→      const at = (x: number) => fit.intercept + fit.slope * x;
+  1466→      markData.push([
+  1467→        {
+  1468→          coord: [lo, at(lo)],
+  1469→          symbol: "none",
+  1470→          lineStyle: { color: t.gold, width: 1.4, type: [5, 5], opacity: 0.7 },
+  1471→          label: { show: false },
+  1472→        },
+  1473→        { coord: [hi, at(hi)], symbol: "none" },
+  1474→      ]);
+  1475→    }
+  1476→  }
+  1477→  const mark = markLineOf(markData, true);
+  1478→
+  1479→  const series: ScatterSeriesOption[] = [
+  1480→    {
+  1481→      type: "scatter",
+  1482→      name: `${spec.xLabel} · ${spec.yLabel}`,
+  1483→      data: xy.map((p) =>
+  1484→        sized ? [p.x, p.y, typeof p.size === "number" ? p.size : 4] : [p.x, p.y],
+  1485→      ),
+  1486→      symbolSize: sized
+  1487→        ? (val: number[]) => {
+  1488→            const s = Number(val[2]);
+  1489→            return Math.min(18, Math.max(4, Number.isFinite(s) ? s : 4));
+  1490→          }
+  1491→        : 5,
+  1492→      itemStyle: { color: toRgba(t.green, 0.5) },
+  1493→      emphasis: { itemStyle: { color: t.gold } },
+  1494→      ...(mark ? { markLine: mark } : {}),
+  1495→    },
+  1496→  ];
+  1497→
+  1498→  return {
+  1499→    grid: { left: 8, right: 14, top: 14, bottom: 8, containLabel: true },
+  1500→    tooltip: {
+  1501→      trigger: mode.trigger,
+  1502→      axisPointer:
+  1503→        mode.trigger === "axis"
+  1504→          ? {
+  1505→              type: "cross",
+  1506→              label: { backgroundColor: t.popover, color: t.foreground, fontSize: 9.5 },
+  1507→            }
+  1508→          : undefined,
+  1509→      ...tooltipChassis(t),
+  1510→      ...(mode.show ? {} : { show: false }),
+  1511→      formatter: (p) => {
+  1512→        const { value } = (Array.isArray(p) ? p[0] : p) as { value: [number, number] };
+  1513→        const x = byPresentation(Number(value[0]), spec.xPresentation, spec.xCurrencySymbol);
+  1514→        const y = byPresentation(Number(value[1]), spec.yPresentation, spec.yCurrencySymbol);
+  1515→        return `${spec.xLabel}: ${x}<br/>${spec.yLabel}: ${y}`;
+  1516→      },
+  1517→    },
+  1518→    xAxis: {
+  1519→      type: "value",
+  1520→      axisLine: { show: false },
+  1521→      axisTick: { show: false },
+  1522→      axisLabel: {
+  1523→        show: xLabels,
+  1524→        color: t.muted,
+  1525→        fontSize: 9.5,
+  1526→        fontFamily: fontOf(t, cfg),
+  1527→        formatter: xFmt,
+  1528→      },
+  1529→      splitLine: gridlines
+  1530→        ? { show: true, lineStyle: { color: t.gridline } }
+  1531→        : { show: false },
+  1532→    },
+  1533→    yAxis: {
+  1534→      type: "value",
+  1535→      axisLine: { show: false },
+  1536→      axisTick: { show: false },
+  1537→      axisLabel: {
+  1538→        show: yLabels,
+  1539→        color: t.muted,
+  1540→        fontSize: 9.5,
+  1541→        fontFamily: fontOf(t, cfg),
+  1542→        formatter: yFmt,
+  1543→      },
+  1544→      splitLine: gridlines
+  1545→        ? { show: true, lineStyle: { color: t.gridline } }
+  1546→        : { show: false },
+  1547→    },
+  1548→    series,
+  1549→    animationDuration: 480,
+  1550→  };
+  1551→}
+  1552→
+  1553→/** Cartesian heatmap: a paper-to-forest ramp across the row × column matrix. */
+  1554→export function buildHeatmapOption(
+  1555→  spec: ChartSpec,
+  1556→  theme: Theme = "light",
+  1557→  opts?: ChartThemeOpts,
+  1558→): EChartsOption {
+  1559→  const t = resolveTokens(theme, opts);
+  1560→  const cfg = opts?.config ?? {};
+  1561→  const hint = hintHtml(opts, t);
+  1562→  const matrix = spec.matrix ?? { rows: [], cols: [], values: [] };
+  1563→  const cells: [number, number, number][] = [];
+  1564→  matrix.values.forEach((row, r) => {
+  1565→    row.forEach((v, c) => {
+  1566→      if (Number.isFinite(v)) cells.push([c, r, v]);
+  1567→    });
+  1568→  });
+  1569→  const finite = cells.map((cell) => cell[2]);
+  1570→  const lo = finite.length ? Math.min(...finite) : 0;
+  1571→  const hi = finite.length ? Math.max(...finite) : 0;
+  1572→  return {
+  1573→    grid: { left: 8, right: 8, top: 10, bottom: 34, containLabel: true },
+  1574→    tooltip: {
+  1575→      trigger: "item",
+  1576→      ...tooltipChassis(t),
+  1577→      formatter: (p) => {
+  1578→        const { value } = p as { value: [number, number, number] };
+  1579→        const row = matrix.rows[value[1]] ?? "";
+  1580→        const col = matrix.cols[value[0]] ?? "";
+  1581→        const body = byPresentation(Number(value[2]), spec.yPresentation, spec.yCurrencySymbol);
+  1582→        return `${row} · ${col}: ${body}${hint}`;
+  1583→      },
+  1584→    },
+  1585→    xAxis: {
+  1586→      type: "category",
+  1587→      data: matrix.cols,
+  1588→      axisLine: { lineStyle: { color: t.border } },
+  1589→      axisTick: { show: false },
+  1590→      axisLabel: { color: t.muted, fontSize: labelSizeOf(cfg), fontFamily: fontOf(t, cfg) },
+  1591→    },
+  1592→    yAxis: {
+  1593→      type: "category",
+  1594→      data: matrix.rows,
+  1595→      axisLine: { lineStyle: { color: t.border } },
+  1596→      axisTick: { show: false },
+  1597→      axisLabel: { color: t.muted, fontSize: labelSizeOf(cfg), fontFamily: fontOf(t, cfg) },
+  1598→    },
+  1599→    visualMap: {
+  1600→      type: "continuous",
+  1601→      min: lo,
+  1602→      max: hi > lo ? hi : lo + 1,
+  1603→      orient: "horizontal",
+  1604→      left: "center",
+  1605→      bottom: 0,
+  1606→      itemWidth: 10,
+  1607→      itemHeight: 70,
+  1608→      calculable: false,
+  1609→      text: ["", ""],
+  1610→      inRange: { color: [toRgba(t.foreground, 0.06), t.green] },
+  1611→    },
+  1612→    series: [
+  1613→      {
+  1614→        type: "heatmap",
+  1615→        data: cells,
+  1616→      },
+  1617→    ],
+  1618→    animationDuration: 480,
+  1619→  };
+  1620→}
+  1621→
+  1622→/** Treemap: composition as quiet rectangles, labels only where tiles breathe. */
+  1623→export function buildTreemapOption(
+  1624→  spec: ChartSpec,
+  1625→  theme: Theme = "light",
+  1626→  opts?: ChartThemeOpts,
+  1627→): EChartsOption {
+  1628→  const t = resolveTokens(theme, opts);
+  1629→  const cfg = opts?.config ?? {};
+  1630→  const hl = highlightSetOf(opts);
+  1631→  const hint = hintHtml(opts, t);
+  1632→  const total = spec.points.reduce((sum, p) => sum + p.value, 0);
+  1633→  return {
+  1634→    tooltip: {
+  1635→      trigger: "item",
+  1636→      ...tooltipChassis(t),
+  1637→      formatter: (p) => {
+  1638→        const { name, value } = p as { name: string; value: number };
+  1639→        const body = byPresentation(Number(value), spec.yPresentation, spec.yCurrencySymbol);
+  1640→        return `${name}: ${body}${hint}`;
+  1641→      },
+  1642→    },
+  1643→    series: [
+  1644→      {
+  1645→        type: "treemap",
+  1646→        breadcrumb: { show: false },
+  1647→        nodeClick: false,
+  1648→        label: {
+  1649→          show: spec.points.length <= 12,
+  1650→          color: t.muted,
+  1651→          fontSize: cfg.labelFontSize ?? 10,
+  1652→          fontFamily: fontOf(t, cfg),
+  1653→          overflow: "truncate",
+  1654→        },
+  1655→        data: spec.points.map((p, i) => {
+  1656→          const share = total > 0 ? p.value / total : 0;
+  1657→          return {
+  1658→            name: p.label,
+  1659→            value: p.value,
+  1660→            itemStyle: {
+  1661→              color: conditionalOf(p.value, cfg.conditional) ?? t.palette[i % t.palette.length],
+  1662→              borderRadius: 3,
+  1663→              gapWidth: 2,
+  1664→              ...(hl !== null && !hl.has(p.label) ? { opacity: 0.22 } : {}),
+  1665→            },
+  1666→            ...(share < 0.08 ? { label: { show: false } } : {}),
+  1667→          };
+  1668→        }),
+  1669→      },
+  1670→    ],
+  1671→    animationDuration: 550,
+  1672→  };
+  1673→}
+  1674→
+  1675→export function buildChartOption(
+  1676→  spec: ChartSpec,
+  1677→  theme: Theme = "light",
+  1678→  opts?: ChartThemeOpts,
+  1679→): EChartsOption {
+  1680→  switch (spec.kind) {
+  1681→    case "bar":
+  1682→      return buildBarOption(spec, theme, opts);
+  1683→    case "line":
+  1684→      return buildLineOption(spec, theme, opts);
+  1685→    case "area":
+  1686→      return buildAreaOption(spec, theme, opts);
+  1687→    case "pie":
+  1688→      return buildPieOption(spec, theme, opts);
+  1689→    case "heatmap":
+  1690→      return buildHeatmapOption(spec, theme, opts);
+  1691→    case "treemap":
+  1692→      return buildTreemapOption(spec, theme, opts);
+  1693→    case "hbar":
+  1694→      return buildHBarOption(spec, theme, opts);
+  1695→    case "scatter":
+  1696→      return buildScatterOption(spec, theme, opts);
+  1697→    case "donut":
+  1698→    default:
+  1699→      return buildDonutOption(spec, theme, opts);
+  1700→  }
+  1701→}
+  1702→

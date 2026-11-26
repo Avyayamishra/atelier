@@ -1,0 +1,998 @@
+     1→"use client";
+     2→
+     3→import { Plus, Trash2, X } from "lucide-react";
+     4→import { useTheme } from "next-themes";
+     5→
+     6→import type {
+     7→  CanvasNode,
+     8→  ChartBinding,
+     9→  ChartConfig,
+    10→  ChartConditionalRule,
+    11→  ChartRefLine,
+    12→} from "@/engines/editor/types";
+    13→import { DEFAULT_CHART_CONFIG, STYLE_SWATCHES } from "@/engines/editor/types";
+    14→import type { ChartNodeSpec } from "@/engines/viz/types";
+    15→import { chartAxisDefaults } from "@/engines/viz/chart-options";
+    16→import { chartBindingComplete } from "@/engines/viz/compute";
+    17→import type { DatasetRecord } from "@/lib/projects/types";
+    18→import { useDesignStore } from "@/stores/use-design-store";
+    19→import { paperFor } from "@/components/workspace/paper";
+    20→import {
+    21→  ChoiceSelect,
+    22→  ColumnChip,
+    23→  DraftInput,
+    24→  FieldSelect,
+    25→  Row,
+    26→  Section,
+    27→  SliderRow,
+    28→  SwatchPicker,
+    29→  TinyIconButton,
+    30→  ToggleRow,
+    31→  type ColumnOption,
+    32→  type LabeledOption,
+    33→  type Swatch,
+    34→} from "./controls";
+    35→import { cn } from "@/lib/utils";
+    36→
+    37→/**
+    38→ * ATELIER — CHART PROPERTIES
+    39→ *
+    40→ * The chart's full wardrobe: the kind of chart (nine, switched in place),
+    41→ * the wiring (dimension, one measure or several, the colour split, the
+    42→ * scatter's size encoding), the ordering — then the dressing, every
+    43→ * control in place: series colours, kind styling, axes, legend and
+    44→ * tooltip, annotations, conditional colour, typography.
+    45→ */
+    46→
+    47→const KIND_OPTIONS: { value: ChartBinding["chartKind"]; label: string; hint: string }[] = [
+    48→  { value: "bar", label: "Bar", hint: "Compare a few categories" },
+    49→  { value: "line", label: "Line", hint: "Follow a trend over time" },
+    50→  { value: "area", label: "Area", hint: "Trend with filled volume" },
+    51→  { value: "pie", label: "Pie", hint: "Share of a whole" },
+    52→  { value: "donut", label: "Donut", hint: "Share with a quiet centre" },
+    53→  { value: "hbar", label: "Ranking", hint: "Top-N horizontal bars" },
+    54→  { value: "scatter", label: "Scatter", hint: "Two measures, correlated" },
+    55→  { value: "heatmap", label: "Heatmap", hint: "Two dimensions, one intensity" },
+    56→  { value: "treemap", label: "Treemap", hint: "Hierarchy by share" },
+    57→];
+    58→
+    59→const AGG_OPTIONS: LabeledOption[] = [
+    60→  { value: "sum", label: "Sum" },
+    61→  { value: "avg", label: "Average" },
+    62→  { value: "count", label: "Count rows" },
+    63→  { value: "min", label: "Minimum" },
+    64→  { value: "max", label: "Maximum" },
+    65→];
+    66→
+    67→const GRAIN_OPTIONS: LabeledOption[] = [
+    68→  { value: "day", label: "Daily" },
+    69→  { value: "week", label: "Weekly" },
+    70→  { value: "month", label: "Monthly" },
+    71→  { value: "quarter", label: "Quarterly" },
+    72→  { value: "year", label: "Yearly" },
+    73→];
+    74→
+    75→const SORT_OPTIONS: LabeledOption[] = [
+    76→  { value: "value-desc", label: "Largest first" },
+    77→  { value: "value-asc", label: "Smallest first" },
+    78→  { value: "label-asc", label: "By label" },
+    79→  { value: "none", label: "As encountered" },
+    80→];
+    81→
+    82→const ORIENTATION_OPTIONS: LabeledOption[] = [
+    83→  { value: "vertical", label: "Vertical" },
+    84→  { value: "horizontal", label: "Horizontal" },
+    85→];
+    86→
+    87→const BAR_LABEL_OPTIONS: LabeledOption[] = [
+    88→  { value: "outside", label: "Outside" },
+    89→  { value: "inside", label: "Inside" },
+    90→  { value: "none", label: "None" },
+    91→];
+    92→
+    93→const SLICE_LABEL_OPTIONS: LabeledOption[] = [
+    94→  { value: "none", label: "None" },
+    95→  { value: "outside", label: "Outside" },
+    96→  { value: "inside", label: "Inside" },
+    97→];
+    98→
+    99→const AXIS_DECIMALS_OPTIONS: LabeledOption[] = [
+   100→  { value: "auto", label: "Auto" },
+   101→  { value: "0", label: "0" },
+   102→  { value: "1", label: "1" },
+   103→  { value: "2", label: "2" },
+   104→];
+   105→
+   106→const LEGEND_POSITION_OPTIONS: LabeledOption[] = [
+   107→  { value: "none", label: "None" },
+   108→  { value: "top", label: "Top" },
+   109→  { value: "bottom", label: "Bottom" },
+   110→];
+   111→
+   112→const TOOLTIP_MODE_OPTIONS: LabeledOption[] = [
+   113→  { value: "crosshair", label: "Crosshair" },
+   114→  { value: "follow", label: "Follow" },
+   115→  { value: "none", label: "None" },
+   116→];
+   117→
+   118→const REF_LINE_AXIS_OPTIONS: LabeledOption[] = [
+   119→  { value: "left", label: "Left axis" },
+   120→  { value: "right", label: "Right axis" },
+   121→];
+   122→
+   123→const CONDITION_DIRECTION_OPTIONS: LabeledOption[] = [
+   124→  { value: "above", label: "Above" },
+   125→  { value: "below", label: "Below" },
+   126→];
+   127→
+   128→const TYPEFACE_OPTIONS: LabeledOption[] = [
+   129→  { value: "sans", label: "Sans" },
+   130→  { value: "display", label: "Editorial serif" },
+   131→];
+   132→
+   133→/** The house palette, offered to every series and rule. */
+   134→const SWATCHES: Swatch[] = STYLE_SWATCHES;
+   135→
+   136→export function ChartProperties({
+   137→  node,
+   138→  datasets,
+   139→  columnsFor,
+   140→}: {
+   141→  node: CanvasNode;
+   142→  datasets: DatasetRecord[];
+   143→  columnsFor: (ds: DatasetRecord) => ColumnOption[];
+   144→}) {
+   145→  const updateNode = useDesignStore((s) => s.updateNode);
+   146→  const { resolvedTheme } = useTheme();
+   147→  const canvas = useDesignStore((s) => s.canvas);
+   148→  const paper = paperFor(canvas.background, resolvedTheme === "dark" ? "dark" : "light");
+   149→
+   150→  const binding = (node.binding as ChartBinding | null) ?? null;
+   151→  const spec = node.spec as ChartNodeSpec;
+   152→  /** the stored presentation config; every control reads through `cfg` below */
+   153→  const config: ChartConfig = spec.config ?? {};
+   154→  const cfg: ChartConfig = { ...DEFAULT_CHART_CONFIG, ...config };
+   155→  const ds = datasets.find((d) => d.id === binding?.datasetId) ?? null;
+   156→  const columns = ds ? columnsFor(ds) : [];
+   157→  const dates = columns.filter((c) => c.role === "date");
+   158→  const dimensionIsDate =
+   159→    ds && binding?.dimension
+   160→      ? ds.columns.some((c) => c.name === binding.dimension && c.type === "date")
+   161→      : false;
+   162→
+   163→  const setBinding = (patch: Partial<ChartBinding>) => {
+   164→    if (!binding) return;
+   165→    updateNode(node.id, { binding: { ...binding, ...patch } });
+   166→  };
+   167→
+   168→  /** presentation patches land on the spec's config — defaults first, so every read is stable */
+   169→  const setConfig = (patch: Partial<ChartConfig>) => {
+   170→    updateNode(node.id, {
+   171→      spec: { ...spec, config: { ...DEFAULT_CHART_CONFIG, ...config, ...patch } },
+   172→    });
+   173→  };
+   174→
+   175→  /** a config patch that may also touch the binding (the back-compat gates) — one history entry */
+   176→  const setConfigAndBinding = (
+   177→    configPatch: Partial<ChartConfig>,
+   178→    bindingPatch?: Partial<ChartBinding>,
+   179→  ) => {
+   180→    if (!binding) return;
+   181→    updateNode(node.id, {
+   182→      ...(bindingPatch ? { binding: { ...binding, ...bindingPatch } } : {}),
+   183→      spec: { ...spec, config: { ...DEFAULT_CHART_CONFIG, ...config, ...configPatch } },
+   184→    });
+   185→  };
+   186→
+   187→  if (!binding) {
+   188→    return (
+   189→      <Section label="Data" hint="This chart shows its generated snapshot. Bind it below to edit it live.">
+   190→        <Row label="Dataset" stacked>
+   191→          <ChoiceSelect
+   192→            value=""
+   193→            options={datasets.map((d) => ({ value: d.id, label: d.name }))}
+   194→            placeholder="Choose a dataset…"
+   195→            ariaLabel="Dataset"
+   196→            onChange={(v) => {
+   197→              const target = datasets.find((d) => d.id === v) ?? null;
+   198→              if (!target) return;
+   199→              const cols = columnsFor(target);
+   200→              const measure = cols.find((c) => c.role === "measure")?.name ?? null;
+   201→              const date = cols.find((c) => c.role === "date")?.name ?? null;
+   202→              const category = cols.find((c) => c.role === "dimension" || c.role === "geography")?.name ?? null;
+   203→              const dimension = date ?? category;
+   204→              updateNode(node.id, {
+   205→                binding: {
+   206→                  datasetId: v,
+   207→                  chartKind: "bar",
+   208→                  dimension,
+   209→                  dimension2: null,
+   210→                  dateGrain: dimension === date ? "month" : null,
+   211→                  measure,
+   212→                  agg: "sum",
+   213→                  sort: dimension === date ? "label-asc" : "value-desc",
+   214→                } satisfies ChartBinding,
+   215→              });
+   216→            }}
+   217→          />
+   218→        </Row>
+   219→      </Section>
+   220→    );
+   221→  }
+   222→
+   223→  const kind = binding.chartKind;
+   224→
+   225→  /* ---- which sections this kind carries ---- */
+   226→  const seriesKind = kind === "bar" || kind === "line" || kind === "area" || kind === "hbar";
+   227→  const styleKind = seriesKind || kind === "pie" || kind === "donut";
+   228→  const axesKind = seriesKind || kind === "scatter";
+   229→  const legendKind = kind === "pie" || kind === "donut" || kind === "treemap" || kind === "heatmap";
+   230→  const conditionalKind =
+   231→    kind === "bar" || kind === "hbar" || kind === "pie" || kind === "donut" || kind === "treemap";
+   232→
+   233→  /* ---- the encoding model: the measure list, the colour split ---- */
+   234→  const measureList = binding.measures ?? (binding.measure ? [binding.measure] : []);
+   235→  const multiSeries = measureList.length >= 2 || Boolean(binding.colorBy);
+   236→  const seriesCount = binding.colorBy ? 6 : measureList.length;
+   237→  const seriesColors = cfg.seriesColors ?? [];
+   238→  const referenceLines: ChartRefLine[] = cfg.referenceLines ?? [];
+   239→  const conditional: ChartConditionalRule[] = cfg.conditional ?? [];
+   240→
+   241→  const addMeasure = (name: string) => {
+   242→    if (!name || measureList.includes(name) || measureList.length >= 4) return;
+   243→    const next = [...measureList, name];
+   244→    setBinding({
+   245→      measures: next,
+   246→      measure: next[0] ?? null,
+   247→      // a colour split and several measures cannot share one chart
+   248→      colorBy: next.length > 1 ? null : binding.colorBy,
+   249→    });
+   250→  };
+   251→
+   252→  const removeMeasure = (name: string) => {
+   253→    const next = measureList.filter((m) => m !== name);
+   254→    setBinding({ measures: next, measure: next[0] ?? null });
+   255→  };
+   256→
+   257→  const setColorBy = (v: string) => {
+   258→    const next = v === "__none__" ? null : v;
+   259→    if (!next) {
+   260→      setBinding({ colorBy: null });
+   261→      return;
+   262→    }
+   263→    // splitting by colour folds the measures back to the primary one
+   264→    const primary = binding.measure ?? measureList[0] ?? null;
+   265→    setBinding({ colorBy: next, measures: primary ? [primary] : [], measure: primary });
+   266→  };
+   267→
+   268→  const setSeriesColor = (index: number, color: string | null) => {
+   269→    const next = Array.from({ length: seriesCount }, (_, j) => seriesColors[j] ?? null);
+   270→    next[index] = color;
+   271→    setConfig({ seriesColors: next });
+   272→  };
+   273→
+   274→  const setReferenceLines = (next: ChartRefLine[]) => setConfig({ referenceLines: next });
+   275→
+   276→  /** area fill breathes as a percent of opacity; null reads as the kind's default */
+   277→  const areaFillPct = Math.round((cfg.areaOpacity ?? (kind === "area" ? 0.14 : 0.06)) * 100);
+   278→
+   279→  return (
+   280→    <>
+   281→      <Section label="Chart type" hint={KIND_OPTIONS.find((k) => k.value === kind)?.hint}>
+   282→        <div className="grid grid-cols-3 gap-1.5">
+   283→          {KIND_OPTIONS.map((opt) => (
+   284→            <button
+   285→              key={opt.value}
+   286→              type="button"
+   287→              onClick={() => {
+   288→                const temporal = opt.value === "line" || opt.value === "area";
+   289→                setBinding({
+   290→                  chartKind: opt.value,
+   291→                  sort:
+   292→                    temporal || dimensionIsDate
+   293→                      ? binding.sort === "label-asc"
+   294→                        ? binding.sort
+   295→                        : "label-asc"
+   296→                      : binding.sort === "value-desc"
+   297→                        ? binding.sort
+   298→                        : "value-desc",
+   299→                });
+   300→              }}
+   301→              className={cn(
+   302→                "rounded-md border px-2 py-1.5 text-[10.5px] font-medium transition-colors",
+   303→                kind === opt.value
+   304→                  ? "border-gold/60 bg-gold-soft text-foreground"
+   305→                  : "border-border text-muted-foreground hover:border-gold/40 hover:text-foreground",
+   306→              )}
+   307→            >
+   308→              {opt.label}
+   309→            </button>
+   310→          ))}
+   311→        </div>
+   312→      </Section>
+   313→
+   314→      <Section
+   315→        label="Data"
+   316→        hint={
+   317→          chartBindingComplete(binding)
+   318→            ? undefined
+   319→            : "Wire the remaining fields — the chart draws itself as soon as they are set."
+   320→        }
+   321→      >
+   322→        <Row label="Dataset" stacked>
+   323→          <ChoiceSelect
+   324→            value={binding.datasetId}
+   325→            options={datasets.map((d) => ({ value: d.id, label: d.name }))}
+   326→            ariaLabel="Dataset"
+   327→            onChange={(v) => {
+   328→              const target = datasets.find((d) => d.id === v) ?? null;
+   329→              if (!target) return;
+   330→              const cols = columnsFor(target);
+   331→              const measure = cols.find((c) => c.role === "measure")?.name ?? null;
+   332→              const date = cols.find((c) => c.role === "date")?.name ?? null;
+   333→              const category = cols.find((c) => c.role === "dimension" || c.role === "geography")?.name ?? null;
+   334→              const dimension = date ?? category;
+   335→              setBinding({
+   336→                datasetId: v,
+   337→                dimension,
+   338→                dimension2: null,
+   339→                dateGrain: dimension === date ? "month" : null,
+   340→                measure,
+   341→                measures: measure ? [measure] : [],
+   342→                colorBy: null,
+   343→                sizeBy: null,
+   344→                xMeasure: kind === "scatter" ? measure : binding.xMeasure,
+   345→              });
+   346→            }}
+   347→          />
+   348→        </Row>
+   349→        {kind === "scatter" ? (
+   350→          <>
+   351→            <Row label="X measure" stacked>
+   352→              <FieldSelect
+   353→                value={binding.xMeasure ?? ""}
+   354→                columns={columns.filter((c) => c.role === "measure")}
+   355→                placeholder="Horizontal axis…"
+   356→                onChange={(v) => setBinding({ xMeasure: v === "__none__" ? null : v })}
+   357→              />
+   358→            </Row>
+   359→            <Row label="Y measure" stacked>
+   360→              <FieldSelect
+   361→                value={binding.measure ?? ""}
+   362→                columns={columns.filter((c) => c.role === "measure")}
+   363→                placeholder="Vertical axis…"
+   364→                onChange={(v) => setBinding({ measure: v === "__none__" ? null : v })}
+   365→              />
+   366→            </Row>
+   367→            <Row label="Size by" stacked>
+   368→              <FieldSelect
+   369→                value={binding.sizeBy ?? ""}
+   370→                columns={columns.filter((c) => c.role === "measure")}
+   371→                includeNone
+   372→                noneLabel="Fixed size"
+   373→                placeholder="Fixed size"
+   374→                ariaLabel="Size by"
+   375→                onChange={(v) => setBinding({ sizeBy: v === "__none__" ? null : v })}
+   376→              />
+   377→            </Row>
+   378→          </>
+   379→        ) : (
+   380→          <>
+   381→            {kind === "heatmap" ? (
+   382→              <Row label="Rows (dimension)" stacked>
+   383→                <FieldSelect
+   384→                  value={binding.dimension ?? ""}
+   385→                  columns={columns.filter((c) => c.role === "dimension" || c.role === "geography")}
+   386→                  placeholder="Row categories…"
+   387→                  onChange={(v) => setBinding({ dimension: v === "__none__" ? null : v })}
+   388→                />
+   389→              </Row>
+   390→            ) : (
+   391→              <Row label={dimensionIsDate ? "Time axis" : "Dimension"} stacked>
+   392→                <FieldSelect
+   393→                  value={binding.dimension ?? ""}
+   394→                  columns={
+   395→                    kind === "line" || kind === "area"
+   396→                      ? columns
+   397→                      : columns.filter((c) => c.role === "dimension" || c.role === "geography" || c.role === "date")
+   398→                  }
+   399→                  includeNone={kind !== "line" && kind !== "area"}
+   400→                  noneLabel="No dimension"
+   401→                  placeholder={kind === "line" || kind === "area" ? "Choose a field…" : "Slice by…"}
+   402→                  onChange={(v) => {
+   403→                    const name = v === "__none__" ? null : v;
+   404→                    const isDate = ds?.columns.some((c) => c.name === name && c.type === "date") ?? false;
+   405→                    setBinding({
+   406→                      dimension: name,
+   407→                      dateGrain: isDate ? (binding.dateGrain ?? "month") : null,
+   408→                    });
+   409→                  }}
+   410→                />
+   411→              </Row>
+   412→            )}
+   413→            {kind === "heatmap" ? (
+   414→              <Row label="Columns (dimension)" stacked>
+   415→                <FieldSelect
+   416→                  value={binding.dimension2 ?? ""}
+   417→                  columns={columns.filter((c) => c.role === "dimension" || c.role === "geography")}
+   418→                  placeholder="Column categories…"
+   419→                  onChange={(v) => setBinding({ dimension2: v === "__none__" ? null : v })}
+   420→                />
+   421→              </Row>
+   422→            ) : null}
+   423→            {seriesKind ? (
+   424→              <Row label="Measures" stacked>
+   425→                {measureList.length > 0 ? (
+   426→                  <div className="flex flex-wrap items-center gap-1.5">
+   427→                    {measureList.map((name) => (
+   428→                      <span
+   429→                        key={name}
+   430→                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-border py-0.5 pl-1.5 pr-1"
+   431→                      >
+   432→                        <span className="min-w-0 truncate">
+   433→                          <ColumnChip
+   434→                            column={columns.find((c) => c.name === name) ?? { name, type: "number" }}
+   435→                          />
+   436→                        </span>
+   437→                        <button
+   438→                          type="button"
+   439→                          aria-label={`Remove ${name}`}
+   440→                          title={`Remove ${name}`}
+   441→                          onClick={() => removeMeasure(name)}
+   442→                          className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+   443→                        >
+   444→                          <X className="size-3" aria-hidden />
+   445→                        </button>
+   446→                      </span>
+   447→                    ))}
+   448→                  </div>
+   449→                ) : (
+   450→                  <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   451→                    Plot one measure or several — each becomes its own series.
+   452→                  </p>
+   453→                )}
+   454→                {measureList.length < 4 ? (
+   455→                  <FieldSelect
+   456→                    value=""
+   457→                    columns={columns.filter((c) => c.role === "measure")}
+   458→                    placeholder="Add a measure…"
+   459→                    ariaLabel="Add a measure"
+   460→                    onChange={addMeasure}
+   461→                  />
+   462→                ) : (
+   463→                  <p className="text-[10px] text-muted-foreground">Four measures at most.</p>
+   464→                )}
+   465→              </Row>
+   466→            ) : (
+   467→              <Row label="Measure" stacked>
+   468→                <FieldSelect
+   469→                  value={binding.measure ?? ""}
+   470→                  columns={columns.filter((c) => c.role === "measure")}
+   471→                  includeNone
+   472→                  noneLabel="Count rows"
+   473→                  placeholder="Plot…"
+   474→                  onChange={(v) => setBinding({ measure: v === "__none__" ? null : v })}
+   475→                />
+   476→              </Row>
+   477→            )}
+   478→            <Row label="Aggregation" stacked>
+   479→              <ChoiceSelect
+   480→                value={binding.agg}
+   481→                options={AGG_OPTIONS}
+   482→                onChange={(v) => setBinding({ agg: v as ChartBinding["agg"] })}
+   483→              />
+   484→            </Row>
+   485→          </>
+   486→        )}
+   487→        {dimensionIsDate && (kind === "line" || kind === "area" || kind === "bar" || kind === "heatmap") ? (
+   488→          <Row label="Grain" stacked>
+   489→            <ChoiceSelect
+   490→              value={binding.dateGrain ?? "month"}
+   491→              options={GRAIN_OPTIONS}
+   492→              onChange={(v) => setBinding({ dateGrain: v as ChartBinding["dateGrain"] })}
+   493→            />
+   494→          </Row>
+   495→        ) : null}
+   496→        {dates.length > 0 && kind !== "scatter" && kind !== "heatmap" ? (
+   497→          <p className="text-[10px] leading-relaxed text-muted-foreground">
+   498→            A date column as the axis groups itself by grain automatically.
+   499→          </p>
+   500→        ) : null}
+   501→      </Section>
+   502→
+   503→      {kind !== "scatter" && kind !== "heatmap" ? (
+   504→        <Section label="Ordering">
+   505→          <Row label="Sort" stacked>
+   506→            <ChoiceSelect
+   507→              value={binding.sort ?? "value-desc"}
+   508→              options={SORT_OPTIONS}
+   509→              onChange={(v) => setBinding({ sort: v as ChartBinding["sort"] })}
+   510→            />
+   511→          </Row>
+   512→          {(kind === "hbar" || kind === "bar" || kind === "treemap") ? (
+   513→            <SliderRow
+   514→              label={kind === "hbar" ? "Ranking length" : "Entries shown"}
+   515→              value={binding.limit ?? (kind === "treemap" ? 12 : 10)}
+   516→              min={3}
+   517→              max={kind === "treemap" ? 20 : 15}
+   518→              onChange={(v) => setBinding({ limit: Math.round(v) })}
+   519→            />
+   520→          ) : null}
+   521→        </Section>
+   522→      ) : null}
+   523→
+   524→      {seriesKind ? (
+   525→        <Section label="Series & colour">
+   526→          <Row label="Split colour by" stacked>
+   527→            <FieldSelect
+   528→              value={binding.colorBy ?? ""}
+   529→              columns={columns.filter((c) => c.role === "dimension" || c.role === "geography")}
+   530→              includeNone
+   531→              noneLabel="Single colour"
+   532→              placeholder="Single colour"
+   533→              ariaLabel="Split colour by"
+   534→              onChange={setColorBy}
+   535→            />
+   536→          </Row>
+   537→          {measureList.length >= 2 ? (
+   538→            <p className="text-[10px] text-muted-foreground">
+   539→              A colour split folds the chart back to its primary measure.
+   540→            </p>
+   541→          ) : null}
+   542→          {multiSeries ? (
+   543→            <ToggleRow
+   544→              label="Stacked"
+   545→              checked={Boolean(binding.stack)}
+   546→              onChange={(v) => setBinding({ stack: v })}
+   547→            />
+   548→          ) : (
+   549→            <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   550→              Stacking unlocks with a second measure or a colour split.
+   551→            </p>
+   552→          )}
+   553→          {kind === "bar" || kind === "line" || kind === "area" ? (
+   554→            measureList.length >= 2 ? (
+   555→              <ToggleRow
+   556→                label="Dual axis"
+   557→                checked={Boolean(binding.dualAxis)}
+   558→                onChange={(v) => setBinding({ dualAxis: v })}
+   559→              />
+   560→            ) : (
+   561→              <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   562→                A second measure unlocks the right-hand value axis.
+   563→              </p>
+   564→            )
+   565→          ) : null}
+   566→          {multiSeries ? (
+   567→            <div className="space-y-1.5">
+   568→              {Array.from({ length: seriesCount }, (_, i) => (
+   569→                <Row key={`series-${i}`} label={`Series ${i + 1}`}>
+   570→                  <SwatchPicker
+   571→                    value={seriesColors[i] ?? null}
+   572→                    swatches={SWATCHES}
+   573→                    allowNone
+   574→                    onChange={(v) => setSeriesColor(i, v)}
+   575→                  />
+   576→                </Row>
+   577→              ))}
+   578→              <p className="text-[10px] text-muted-foreground">Unset series follow the house palette.</p>
+   579→            </div>
+   580→          ) : null}
+   581→        </Section>
+   582→      ) : null}
+   583→
+   584→      {styleKind ? (
+   585→        <Section label="Style">
+   586→          {kind === "bar" ? (
+   587→            <Row label="Orientation" stacked>
+   588→              <ChoiceSelect
+   589→                value={cfg.orientation ?? "vertical"}
+   590→                options={ORIENTATION_OPTIONS}
+   591→                ariaLabel="Bar orientation"
+   592→                onChange={(v) => setConfig({ orientation: v as ChartConfig["orientation"] })}
+   593→              />
+   594→            </Row>
+   595→          ) : null}
+   596→          {kind === "bar" || kind === "hbar" ? (
+   597→            <>
+   598→              <SliderRow
+   599→                label="Corner radius"
+   600→                value={cfg.barRadius ?? 3}
+   601→                min={0}
+   602→                max={12}
+   603→                step={1}
+   604→                suffix="px"
+   605→                onChange={(v) => setConfig({ barRadius: v })}
+   606→              />
+   607→              <SliderRow
+   608→                label="Bar spacing"
+   609→                value={cfg.barGapPct ?? 30}
+   610→                min={0}
+   611→                max={100}
+   612→                step={5}
+   613→                suffix="%"
+   614→                onChange={(v) => setConfig({ barGapPct: v })}
+   615→              />
+   616→              <SliderRow
+   617→                label="Category spacing"
+   618→                value={cfg.barCategoryGapPct ?? 20}
+   619→                min={10}
+   620→                max={100}
+   621→                step={5}
+   622→                suffix="%"
+   623→                onChange={(v) => setConfig({ barCategoryGapPct: v })}
+   624→              />
+   625→              <ToggleRow
+   626→                label="Gradient fill"
+   627→                checked={Boolean(cfg.barGradient)}
+   628→                onChange={(v) => setConfig({ barGradient: v })}
+   629→              />
+   630→              <Row label="Labels" stacked>
+   631→                <ChoiceSelect
+   632→                  value={cfg.labelPosition ?? "outside"}
+   633→                  options={BAR_LABEL_OPTIONS}
+   634→                  ariaLabel="Value labels"
+   635→                  onChange={(v) => {
+   636→                    // the binding gate only moves when the labels turn off or back on
+   637→                    const prev = cfg.labelPosition ?? "outside";
+   638→                    setConfigAndBinding(
+   639→                      { labelPosition: v as ChartConfig["labelPosition"] },
+   640→                      v === "none" || prev === "none" ? { showLabels: v !== "none" } : undefined,
+   641→                    );
+   642→                  }}
+   643→                />
+   644→              </Row>
+   645→            </>
+   646→          ) : null}
+   647→          {kind === "line" || kind === "area" ? (
+   648→            <>
+   649→              <ToggleRow
+   650→                label="Curved line"
+   651→                checked={cfg.curved !== false}
+   652→                onChange={(v) => setConfig({ curved: v })}
+   653→              />
+   654→              <SliderRow
+   655→                label="Line thickness"
+   656→                value={cfg.lineThickness ?? 1.6}
+   657→                min={1}
+   658→                max={4}
+   659→                step={0.5}
+   660→                suffix="px"
+   661→                onChange={(v) => setConfig({ lineThickness: v })}
+   662→              />
+   663→              <ToggleRow
+   664→                label="Point markers"
+   665→                checked={cfg.showMarkers !== false}
+   666→                onChange={(v) => setConfig({ showMarkers: v })}
+   667→              />
+   668→              {cfg.showMarkers !== false ? (
+   669→                <SliderRow
+   670→                  label="Marker size"
+   671→                  value={cfg.markerSize ?? 5}
+   672→                  min={2}
+   673→                  max={10}
+   674→                  step={1}
+   675→                  suffix="px"
+   676→                  onChange={(v) => setConfig({ markerSize: v })}
+   677→                />
+   678→              ) : null}
+   679→              <SliderRow
+   680→                label="Area fill"
+   681→                value={areaFillPct}
+   682→                min={0}
+   683→                max={60}
+   684→                step={5}
+   685→                suffix="%"
+   686→                onChange={(v) => setConfig({ areaOpacity: v / 100 })}
+   687→              />
+   688→              <ToggleRow
+   689→                label="Dashed line"
+   690→                checked={Boolean(cfg.dashed)}
+   691→                onChange={(v) => setConfig({ dashed: v })}
+   692→              />
+   693→              {binding.agg === "avg" ? (
+   694→                <div className="space-y-1">
+   695→                  <ToggleRow
+   696→                    label="Confidence band"
+   697→                    checked={Boolean(cfg.confidenceBand)}
+   698→                    onChange={(v) => setConfig({ confidenceBand: v })}
+   699→                  />
+   700→                  <p className="text-[10px] leading-relaxed text-muted-foreground">
+   701→                    Mean ± 95%, from the raw rows.
+   702→                  </p>
+   703→                </div>
+   704→              ) : null}
+   705→            </>
+   706→          ) : null}
+   707→          {kind === "pie" || kind === "donut" ? (
+   708→            <Row label="Labels" stacked>
+   709→              <ChoiceSelect
+   710→                value={cfg.labelPosition ?? "outside"}
+   711→                options={SLICE_LABEL_OPTIONS}
+   712→                ariaLabel="Labels"
+   713→                onChange={(v) => {
+   714→                  const prev = cfg.labelPosition ?? "outside";
+   715→                  setConfigAndBinding(
+   716→                    { labelPosition: v as ChartConfig["labelPosition"] },
+   717→                    v === "none" || prev === "none" ? { showLabels: v !== "none" } : undefined,
+   718→                  );
+   719→                }}
+   720→              />
+   721→            </Row>
+   722→          ) : null}
+   723→        </Section>
+   724→      ) : null}
+   725→
+   726→      {axesKind ? (
+   727→        <Section label="Axes">
+   728→          <ToggleRow
+   729→            label="Gridlines"
+   730→            checked={cfg.showGridlines ?? chartAxisDefaults(kind).gridlines}
+   731→            onChange={(v) => setConfig({ showGridlines: v })}
+   732→          />
+   733→          <ToggleRow
+   734→            label="Category labels"
+   735→            checked={cfg.showXAxisLabels ?? chartAxisDefaults(kind).xLabels}
+   736→            onChange={(v) => setConfig({ showXAxisLabels: v })}
+   737→          />
+   738→          <ToggleRow
+   739→            label="Value labels"
+   740→            checked={cfg.showYAxisLabels ?? chartAxisDefaults(kind).yLabels}
+   741→            onChange={(v) => setConfig({ showYAxisLabels: v })}
+   742→          />
+   743→          <Row label="Decimals" stacked>
+   744→            <ChoiceSelect
+   745→              value={cfg.axisDecimals == null ? "auto" : String(cfg.axisDecimals)}
+   746→              options={AXIS_DECIMALS_OPTIONS}
+   747→              ariaLabel="Axis decimals"
+   748→              onChange={(v) => setConfig({ axisDecimals: v === "auto" ? null : Number(v) })}
+   749→            />
+   750→          </Row>
+   751→          <ToggleRow
+   752→            label="Compact numbers"
+   753→            checked={cfg.axisCompact !== false}
+   754→            onChange={(v) => setConfig({ axisCompact: v })}
+   755→          />
+   756→          <div className="grid grid-cols-2 gap-2">
+   757→            <Row label="Prefix" stacked>
+   758→              <DraftInput
+   759→                value={cfg.axisPrefix ?? ""}
+   760→                placeholder="$"
+   761→                ariaLabel="Axis prefix"
+   762→                className="w-full"
+   763→                maxLength={6}
+   764→                onChange={(v) => setConfig({ axisPrefix: v })}
+   765→              />
+   766→            </Row>
+   767→            <Row label="Suffix" stacked>
+   768→              <DraftInput
+   769→                value={cfg.axisSuffix ?? ""}
+   770→                placeholder="units"
+   771→                ariaLabel="Axis suffix"
+   772→                className="w-full"
+   773→                maxLength={6}
+   774→                onChange={(v) => setConfig({ axisSuffix: v })}
+   775→              />
+   776→            </Row>
+   777→          </div>
+   778→        </Section>
+   779→      ) : null}
+   780→
+   781→      {multiSeries || legendKind ? (
+   782→        <Section label="Legend & tooltip">
+   783→          <Row label="Legend" stacked>
+   784→            <ChoiceSelect
+   785→              value={cfg.legendPosition ?? "bottom"}
+   786→              options={LEGEND_POSITION_OPTIONS}
+   787→              ariaLabel="Legend position"
+   788→              onChange={(v) => {
+   789→                // the binding gate only moves when the legend turns off or back on
+   790→                const prev = cfg.legendPosition ?? "bottom";
+   791→                setConfigAndBinding(
+   792→                  { legendPosition: v as ChartConfig["legendPosition"] },
+   793→                  v === "none" || prev === "none" ? { showLegend: v !== "none" } : undefined,
+   794→                );
+   795→              }}
+   796→            />
+   797→          </Row>
+   798→          <Row label="Tooltip" stacked>
+   799→            <ChoiceSelect
+   800→              value={cfg.tooltipMode ?? "crosshair"}
+   801→              options={TOOLTIP_MODE_OPTIONS}
+   802→              ariaLabel="Tooltip mode"
+   803→              onChange={(v) => setConfig({ tooltipMode: v as ChartConfig["tooltipMode"] })}
+   804→            />
+   805→          </Row>
+   806→        </Section>
+   807→      ) : null}
+   808→
+   809→      {axesKind ? (
+   810→        <Section label="Annotations">
+   811→          <ToggleRow
+   812→            label="Trend line"
+   813→            checked={Boolean(cfg.showTrendLine)}
+   814→            onChange={(v) => setConfig({ showTrendLine: v })}
+   815→          />
+   816→          {referenceLines.length > 0 ? (
+   817→            <div className="space-y-2">
+   818→              {referenceLines.map((line, i) => (
+   819→                <div key={line.id} className="space-y-1.5 rounded-md border border-border p-2">
+   820→                  <div className="flex items-center gap-1.5">
+   821→                    <DraftInput
+   822→                      value={String(line.value)}
+   823→                      numeric
+   824→                      ariaLabel={`Reference line ${i + 1} value`}
+   825→                      placeholder="Value"
+   826→                      className="w-14"
+   827→                      onChange={(v) => {
+   828→                        const n = Number(v);
+   829→                        if (Number.isFinite(n)) {
+   830→                          setReferenceLines(
+   831→                            referenceLines.map((r, j) => (j === i ? { ...r, value: n } : r)),
+   832→                          );
+   833→                        }
+   834→                      }}
+   835→                    />
+   836→                    <DraftInput
+   837→                      value={line.label}
+   838→                      ariaLabel={`Reference line ${i + 1} label`}
+   839→                      placeholder="e.g. Target"
+   840→                      className="min-w-0 flex-1"
+   841→                      maxLength={24}
+   842→                      onChange={(v) =>
+   843→                        setReferenceLines(
+   844→                          referenceLines.map((r, j) => (j === i ? { ...r, label: v } : r)),
+   845→                        )
+   846→                      }
+   847→                    />
+   848→                    <TinyIconButton
+   849→                      onClick={() => setReferenceLines(referenceLines.filter((_, j) => j !== i))}
+   850→                      label={`Remove reference line ${i + 1}`}
+   851→                    >
+   852→                      <Trash2 className="size-3.5" />
+   853→                    </TinyIconButton>
+   854→                  </div>
+   855→                  {binding.dualAxis ? (
+   856→                    <Row label="Axis">
+   857→                      <ChoiceSelect
+   858→                        value={line.axis ?? "left"}
+   859→                        options={REF_LINE_AXIS_OPTIONS}
+   860→                        ariaLabel={`Reference line ${i + 1} axis`}
+   861→                        className="max-w-[110px]"
+   862→                        onChange={(v) =>
+   863→                          setReferenceLines(
+   864→                            referenceLines.map((r, j) =>
+   865→                              j === i ? { ...r, axis: v as "left" | "right" } : r,
+   866→                            ),
+   867→                          )
+   868→                        }
+   869→                      />
+   870→                    </Row>
+   871→                  ) : null}
+   872→                </div>
+   873→              ))}
+   874→            </div>
+   875→          ) : (
+   876→            <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+   877→              Rule a line across the values — a target, a budget, a bound.
+   878→            </p>
+   879→          )}
+   880→          <button
+   881→            type="button"
+   882→            disabled={referenceLines.length >= 3}
+   883→            onClick={() =>
+   884→              setReferenceLines([
+   885→                ...referenceLines,
+   886→                { id: crypto.randomUUID(), value: 0, label: "", axis: "left", color: null, dashed: true },
+   887→              ])
+   888→            }
+   889→            className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border px-2.5 py-1.5 text-[10.5px] text-muted-foreground transition-colors hover:border-gold/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+   890→          >
+   891→            <Plus className="size-3" />
+   892→            Add reference line
+   893→          </button>
+   894→        </Section>
+   895→      ) : null}
+   896→
+   897→      {conditionalKind ? (
+   898→        <Section label="Conditional colour">
+   899→          {conditional.map((rule, i) => (
+   900→            <div key={i} className="flex items-center gap-1.5 rounded-md border border-border p-2">
+   901→              <ChoiceSelect
+   902→                value={rule.direction}
+   903→                options={CONDITION_DIRECTION_OPTIONS}
+   904→                ariaLabel="Direction"
+   905→                className="max-w-[86px]"
+   906→                onChange={(v) => {
+   907→                  const next = conditional.map((r, j) =>
+   908→                    j === i ? { ...r, direction: v as "above" | "below" } : r,
+   909→                  );
+   910→                  setConfig({ conditional: next });
+   911→                }}
+   912→              />
+   913→              <DraftInput
+   914→                value={String(rule.threshold)}
+   915→                numeric
+   916→                ariaLabel="Threshold"
+   917→                className="w-16"
+   918→                onChange={(v) => {
+   919→                  const n = Number(v);
+   920→                  if (Number.isFinite(n)) {
+   921→                    const next = conditional.map((r, j) => (j === i ? { ...r, threshold: n } : r));
+   922→                    setConfig({ conditional: next });
+   923→                  }
+   924→                }}
+   925→              />
+   926→              <SwatchPicker
+   927→                value={rule.color}
+   928→                swatches={SWATCHES}
+   929→                onChange={(v) => {
+   930→                  const next = conditional.map((r, j) => (j === i ? { ...r, color: v ?? "gold" } : r));
+   931→                  setConfig({ conditional: next });
+   932→                }}
+   933→              />
+   934→              <button
+   935→                type="button"
+   936→                aria-label="Remove rule"
+   937→                title="Remove rule"
+   938→                onClick={() => setConfig({ conditional: conditional.filter((_, j) => j !== i) })}
+   939→                className="ml-auto flex size-5 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+   940→              >
+   941→                <Trash2 className="size-3" />
+   942→              </button>
+   943→            </div>
+   944→          ))}
+   945→          {conditional.length < 2 ? (
+   946→            <button
+   947→              type="button"
+   948→              onClick={() =>
+   949→                setConfig({
+   950→                  conditional: [
+   951→                    ...conditional,
+   952→                    { direction: "above", threshold: 0, color: "gold" },
+   953→                  ],
+   954→                })
+   955→              }
+   956→              className="flex items-center gap-1.5 rounded-md border border-dashed border-border px-2.5 py-1.5 text-[10.5px] text-muted-foreground transition-colors hover:border-gold/50 hover:text-foreground"
+   957→            >
+   958→              <Plus className="size-3" />
+   959→              Add a rule — values change colour when they cross a threshold
+   960→            </button>
+   961→          ) : (
+   962→            <p className="text-[10px] text-muted-foreground">Two rules at most; the first match wins.</p>
+   963→          )}
+   964→        </Section>
+   965→      ) : null}
+   966→
+   967→      <Section label="Type">
+   968→        <Row label="Typeface" stacked>
+   969→          <ChoiceSelect
+   970→            value={cfg.fontFamily ?? "sans"}
+   971→            options={TYPEFACE_OPTIONS}
+   972→            ariaLabel="Typeface"
+   973→            onChange={(v) => setConfig({ fontFamily: v as ChartConfig["fontFamily"] })}
+   974→          />
+   975→        </Row>
+   976→        <SliderRow
+   977→          label="Label size"
+   978→          value={cfg.labelFontSize ?? 9.5}
+   979→          min={7}
+   980→          max={14}
+   981→          step={0.5}
+   982→          suffix="px"
+   983→          onChange={(v) => setConfig({ labelFontSize: v })}
+   984→        />
+   985→      </Section>
+   986→
+   987→      {ds && binding.measure ? (
+   988→        <p className="px-3.5 pb-3.5 pt-1 text-[10px] text-muted-foreground">
+   989→          <ColumnChip
+   990→            column={columns.find((c) => c.name === binding.measure) ?? { name: binding.measure, type: "number" }}
+   991→          />
+   992→          {` · ${paper.dark ? "night" : "day"} paper`}
+   993→        </p>
+   994→      ) : null}
+   995→    </>
+   996→  );
+   997→}
+   998→

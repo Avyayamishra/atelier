@@ -1,0 +1,1051 @@
+     1→"use client";
+     2→
+     3→import { create } from "zustand";
+     4→import type { CanvasDoc, DashboardDoc } from "@/engines/editor/types";
+     5→import type { DashboardBrief, Recommendation } from "@/engines/viz/types";
+     6→import { fallbackBrief, recommendDataset } from "@/engines/viz";
+     7→import { composeDashboard } from "@/engines/viz/compose";
+     8→import { arrangeDashboard } from "@/engines/editor/arrange";
+     9→import { migrateDashboardDoc } from "@/engines/editor/types";
+    10→import {
+    11→  blendName,
+    12→  buildIntelligence,
+    13→  computeJoinChain,
+    14→  computeUnion,
+    15→  describeRecipe,
+    16→  detectRelationshipCandidates,
+    17→  invalidateResolution,
+    18→  planUnifiedWorkspace,
+    19→  profileDataset,
+    20→  registerDatasetForDuck,
+    21→  resolveDataset,
+    22→  warmUpDuck,
+    23→} from "@/engines/data";
+    24→import type {
+    25→  CalculatedField,
+    26→  DerivationRecipe,
+    27→  IntelligenceReport,
+    28→  Relationship,
+    29→  RelationshipCandidate,
+    30→  TransformStep,
+    31→} from "@/engines/data/types";
+    32→import type { DatasetRecord, ProjectMeta } from "@/lib/projects/types";
+    33→import type { BriefElementInput, BriefRequest } from "@/lib/ai/types";
+    34→import { newId } from "@/lib/projects/store";
+    35→import {
+    36→  addDatasetToProject,
+    37→  deleteDataset as deleteDatasetPersist,
+    38→  loadProject as loadProjectPersist,
+    39→  renameProject as renameProjectPersist,
+    40→  updateDatasetRecord,
+    41→  updateProjectCanvas,
+    42→  updateProjectDashboard,
+    43→  updateProjectModel,
+    44→  updateDatasetPreparation,
+    45→} from "@/lib/projects/manager";
+    46→import { useProjectsStore } from "./use-projects-store";
+    47→import { toast } from "sonner";
+    48→
+    49→export type EditorPanel =
+    50→  | "data"
+    51→  | "layout"
+    52→  | "insights"
+    53→  | "elements"
+    54→  | "layers"
+    55→  | "model"
+    56→  | null;
+    57→export type SuggestionsState = "idle" | "loading" | "ready";
+    58→export type LoadState = "idle" | "loading" | "ready" | "missing";
+    59→export type BriefState = "idle" | "loading" | "ready";
+    60→
+    61→/** The generation ceremony, stage by stage. */
+    62→const GENERATION_STAGES = [
+    63→  "Studying the columns",
+    64→  "Selecting the headline figures",
+    65→  "Discovering the comparisons",
+    66→  "Composing the charts",
+    67→  "Naming and arranging the board",
+    68→];
+    69→
+    70→const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    71→
+    72→/**
+    73→ * The dashboard workspace state — the design editor's document and the
+    74→ * datasets feeding it. Suggestions are computed by the visualization
+    75→ * engine from the active dataset; the intelligence study comes from the
+    76→ * data engine (deterministic, recomputed for legacy phase-1 records).
+    77→ *
+    78→ * Phase 3 adds the generated dashboard: its document, the advisory
+    79→ * naming cache (with a deterministic fallback), and the generation
+    80→ * ceremony's state machine. All computation happens on-device; the
+    81→ * language model only ever names the result.
+    82→ */
+    83→
+    84→interface EditorState {
+    85→  projectId: string | null;
+    86→  project: ProjectMeta | null;
+    87→  datasets: DatasetRecord[];
+    88→  activeDatasetId: string | null;
+    89→  suggestions: Recommendation[] | null;
+    90→  suggestionsState: SuggestionsState;
+    91→  insights: IntelligenceReport | null;
+    92→  insightsState: SuggestionsState;
+    93→  panel: EditorPanel;
+    94→  loadState: LoadState;
+    95→  /** Phase 3 — the project's generated dashboard (null until generated) */
+    96→  dashboard: DashboardDoc | null;
+    97→  /** advisory naming cache, keyed by dataset id */
+    98→  briefs: Record<string, DashboardBrief>;
+    99→  briefState: BriefState;
+   100→  generation: { active: boolean; stage: number; stages: string[]; detail: string | null };
+   101→  loadProject: (id: string) => Promise<boolean>;
+   102→  unload: () => void;
+   103→  setPanel: (panel: EditorPanel) => void;
+   104→  setActiveDataset: (id: string) => void;
+   105→  updateCanvas: (patch: Partial<CanvasDoc>) => void;
+   106→  addDataset: (record: DatasetRecord) => void;
+   107→  renameProject: (name: string) => Promise<void>;
+   108→  /** Fetch (or reuse) the advisory name for a dataset — falls back deterministically. */
+   109→  ensureBrief: (datasetId: string) => Promise<DashboardBrief>;
+   110→  /** Run the generation ceremony for the active dataset. */
+   111→  generateDashboard: () => Promise<void>;
+   112→
+   113→  /* ---- phase 6 — calculated fields & transformations ---- */
+   114→  /** the calculated fields of a dataset (raw record + effective view). */
+   115→  calculatedFieldsOf: (datasetId: string) => CalculatedField[];
+   116→  /** author / edit one calculated field (persisted + resolution invalidated). */
+   117→  saveCalculatedField: (datasetId: string, field: CalculatedField) => Promise<boolean>;
+   118→  /** remove one calculated field. */
+   119→  removeCalculatedField: (datasetId: string, fieldId: string) => Promise<boolean>;
+   120→  /** replace a dataset's whole transformation pipeline (persisted). */
+   121→  saveTransforms: (datasetId: string, steps: TransformStep[]) => Promise<boolean>;
+   122→  /** the effective (prepared) dataset a binding should read. */
+   123→  resolvedDataset: (datasetId: string) => DatasetRecord | null;
+   124→
+   125→  /* ---- phase 8 — the data model: relationships & blends ---- */
+   126→  /** the project's relationship edges (persisted on the meta). */
+   127→  relationships: Relationship[];
+   128→  /** where each dataset sits in the visual model editor. */
+   129→  modelLayout: Record<string, { x: number; y: number }>;
+   130→  /** true while the key detector is scanning the archive. */
+   131→  modelDetecting: boolean;
+   132→  /** study the archive for primary/foreign keys — pure compute, no writes. */
+   133→  detectRelationships: () => Promise<RelationshipCandidate[]>;
+   134→  /** persist a set of relationship edges as the project's data model. */
+   135→  applyRelationships: (relationships: Relationship[]) => Promise<boolean>;
+   136→  /** remember where the model editor's nodes sit (debounced persist). */
+   137→  saveModelLayout: (layout: Record<string, { x: number; y: number }>) => void;
+   138→  /** materialize a blend (join chain / union) as a new derived dataset. */
+   139→  createDerivedDataset: (
+   140→    recipe: DerivationRecipe,
+   141→    name?: string,
+   142→  ) => Promise<DatasetRecord | null>;
+   143→  /** remove a dataset (blocked while another blend feeds from it). */
+   144→  removeDataset: (id: string) => Promise<boolean>;
+   145→  /** detect keys, then blend the fact table with its dimensions. */
+   146→  createUnifiedWorkspace: () => Promise<DatasetRecord | null>;
+   147→  /** recompute every derived dataset from its parents' current data. */
+   148→  reconcileDerived: () => Promise<void>;
+   149→}
+   150→
+   151→let suggestionToken = 0;
+   152→let canvasSaveTimer: ReturnType<typeof setTimeout> | null = null;
+   153→let modelLayoutSaveTimer: ReturnType<typeof setTimeout> | null = null;
+   154→/** Last-seen derivation signatures — blends whose parents did not change are skipped. */
+   155→const derivationSignatures = new Map<string, string>();
+   156→
+   157→export const useEditorStore = create<EditorState>((set, get) => ({
+   158→  projectId: null,
+   159→  project: null,
+   160→  datasets: [],
+   161→  activeDatasetId: null,
+   162→  suggestions: null,
+   163→  suggestionsState: "idle",
+   164→  insights: null,
+   165→  insightsState: "idle",
+   166→  panel: "data",
+   167→  loadState: "idle" as LoadState,
+   168→  dashboard: null,
+   169→  briefs: {},
+   170→  briefState: "idle",
+   171→  generation: { active: false, stage: 0, stages: GENERATION_STAGES, detail: null },
+   172→  relationships: [],
+   173→  modelLayout: {},
+   174→  modelDetecting: false,
+   175→
+   176→  loadProject: async (id) => {
+   177→    set({ loadState: "loading" });
+   178→    const loaded = await loadProjectPersist(id);
+   179→    if (!loaded) {
+   180→      set({
+   181→        projectId: null,
+   182→        project: null,
+   183→        datasets: [],
+   184→        activeDatasetId: null,
+   185→        suggestions: null,
+   186→        suggestionsState: "idle",
+   187→        insights: null,
+   188→        insightsState: "idle",
+   189→        dashboard: null,
+   190→        briefState: "idle",
+   191→        loadState: "missing",
+   192→      });
+   193→      return false;
+   194→    }
+   195→
+   196→    const { meta, datasets } = loaded;
+   197→    derivationSignatures.clear();
+   198→    set({
+   199→      projectId: id,
+   200→      project: meta,
+   201→      datasets,
+   202→      activeDatasetId: datasets[0]?.id ?? null,
+   203→      suggestions: null,
+   204→      suggestionsState: datasets.length > 0 ? "loading" : "idle",
+   205→      insights: null,
+   206→      insightsState: datasets.length > 0 ? "loading" : "idle",
+   207→      dashboard: meta.dashboard ? migrateDashboardDoc(meta.dashboard) : null,
+   208→      briefState: "idle",
+   209→      relationships: meta.relationships ?? [],
+   210→      modelLayout: meta.modelLayout ?? {},
+   211→      // Once a board exists, the elements library is the natural first panel.
+   212→      panel: meta.dashboard ? "elements" : "data",
+   213→      loadState: "ready",
+   214→    });
+   215→
+   216→    // Warm the SQL engine in the background — the workspace keeps working
+   217→    // with the local JS engine until it is ready. Registration carries the
+   218→    // PREPARED view (transforms folded), matching what the analysis reads.
+   219→    warmUpDuck();
+   220→    for (const ds of datasets) {
+   221→      void registerDatasetForDuck(resolveDataset(ds)).catch(() => undefined);
+   222→    }
+   223→
+   224→    // Phase 8 — bring every blend back in step with its parents (transforms
+   225→    // or calculated fields may have moved since the last visit), then study
+   226→    // the first dataset.
+   227→    void get().reconcileDerived();
+   228→
+   229→    if (datasets[0]) {
+   230→      void computeSuggestions(datasets[0].id, set, get);
+   231→    }
+   232→    return true;
+   233→  },
+   234→
+   235→  unload: () => {
+   236→    if (canvasSaveTimer) clearTimeout(canvasSaveTimer);
+   237→    if (modelLayoutSaveTimer) clearTimeout(modelLayoutSaveTimer);
+   238→    canvasSaveTimer = null;
+   239→    modelLayoutSaveTimer = null;
+   240→    suggestionToken++;
+   241→    derivationSignatures.clear();
+   242→    set({
+   243→      projectId: null,
+   244→      project: null,
+   245→      datasets: [],
+   246→      activeDatasetId: null,
+   247→      suggestions: null,
+   248→      suggestionsState: "idle",
+   249→      insights: null,
+   250→      insightsState: "idle",
+   251→      dashboard: null,
+   252→      briefState: "idle",
+   253→      relationships: [],
+   254→      modelLayout: {},
+   255→      modelDetecting: false,
+   256→      panel: "data",
+   257→      loadState: "idle",
+   258→    });
+   259→  },
+   260→
+   261→  setPanel: (panel) => set({ panel }),
+   262→
+   263→  setActiveDataset: (id) => {
+   264→    if (get().activeDatasetId === id) return;
+   265→    const cachedBrief = get().briefs[id];
+   266→    set({
+   267→      activeDatasetId: id,
+   268→      suggestions: null,
+   269→      suggestionsState: "loading",
+   270→      insights: null,
+   271→      insightsState: "loading",
+   272→      briefState: cachedBrief ? "ready" : "idle",
+   273→    });
+   274→    void computeSuggestions(id, set, get);
+   275→  },
+   276→
+   277→  updateCanvas: (patch) => {
+   278→    const project = get().project;
+   279→    if (!project) return;
+   280→    const canvas = { ...project.canvas, ...patch };
+   281→    set({ project: { ...project, canvas } });
+   282→
+   283→    if (canvasSaveTimer) clearTimeout(canvasSaveTimer);
+   284→    canvasSaveTimer = setTimeout(() => {
+   285→      canvasSaveTimer = null;
+   286→      void updateProjectCanvas(project.id, canvas)
+   287→        .then(() => useProjectsStore.getState().refresh())
+   288→        .catch(() => undefined);
+   289→    }, 500);
+   290→  },
+   291→
+   292→  addDataset: (record) => {
+   293→    set((s) => ({
+   294→      datasets: [...s.datasets, record],
+   295→      activeDatasetId: record.id,
+   296→      suggestions: null,
+   297→      suggestionsState: "loading",
+   298→      insights: null,
+   299→      insightsState: "loading",
+   300→    }));
+   301→    void registerDatasetForDuck(resolveDataset(record)).catch(() => undefined);
+   302→    void computeSuggestions(record.id, set, get);
+   303→  },
+   304→
+   305→  renameProject: async (name) => {
+   306→    const project = get().project;
+   307→    if (!project) return;
+   308→    const trimmed = name.trim();
+   309→    if (!trimmed) return;
+   310→    set({ project: { ...project, name: trimmed } });
+   311→    await renameProjectPersist(project.id, trimmed);
+   312→    await useProjectsStore.getState().refresh();
+   313→  },
+   314→
+   315→  ensureBrief: async (datasetId) => {
+   316→    const state = get();
+   317→    const ds = state.datasets.find((d) => d.id === datasetId);
+   318→    if (!ds) {
+   319→      return { title: "Overview", subtitle: "Headline figures.", aiAssisted: false };
+   320→    }
+   321→    const cached = state.briefs[datasetId];
+   322→    if (cached) return cached;
+   323→
+   324→    if (get().activeDatasetId === datasetId) set({ briefState: "loading" });
+   325→    const report: IntelligenceReport =
+   326→      ds.intelligence ?? buildIntelligence(ds.profile, ds.columns, ds.rows);
+   327→    const elements: BriefElementInput[] = report.suggestions
+   328→      .slice(0, 6)
+   329→      .map((s): BriefElementInput | null => {
+   330→        switch (s.kind) {
+   331→          case "trend":
+   332→            return { kind: "trend", title: s.title };
+   333→          case "comparison":
+   334→            return { kind: "comparison", title: s.title };
+   335→          case "composition":
+   336→            return { kind: "composition", title: s.title };
+   337→          case "correlation":
+   338→            return { kind: "correlation", title: s.title };
+   339→          case "derived":
+   340→            return { kind: "kpi", title: s.title };
+   341→          default:
+   342→            return null;
+   343→        }
+   344→      })
+   345→      .filter((e): e is BriefElementInput => e !== null);
+   346→    if (elements.length === 0) {
+   347→      // Compose a minimal element list from the census so the namer has context.
+   348→      for (const m of report.measures.slice(0, 3)) {
+   349→        elements.push({ kind: "kpi", title: `Total ${m}` });
+   350→      }
+   351→    }
+   352→
+   353→    const payload: BriefRequest = {
+   354→      datasetName: ds.name,
+   355→      rowCount: ds.rowCount,
+   356→      columnCount: ds.columns.length,
+   357→      measures: report.measures.slice(0, 12),
+   358→      dimensions: report.dimensions.slice(0, 12),
+   359→      geography: report.geography.slice(0, 12),
+   360→      dateColumns: report.dateColumns.slice(0, 12),
+   361→      elements,
+   362→    };
+   363→
+   364→    let brief: DashboardBrief;
+   365→    try {
+   366→      const controller = new AbortController();
+   367→      const timeout = setTimeout(() => controller.abort(), 12_000);
+   368→      const res = await fetch("/api/dashboard-brief", {
+   369→        method: "POST",
+   370→        headers: { "Content-Type": "application/json" },
+   371→        body: JSON.stringify(payload),
+   372→        signal: controller.signal,
+   373→      }).finally(() => clearTimeout(timeout));
+   374→      if (!res.ok) throw new Error(`brief route returned ${res.status}`);
+   375→      const data = (await res.json()) as { brief?: { title: string; subtitle: string } };
+   376→      if (!data.brief) throw new Error("no brief in reply");
+   377→      brief = {
+   378→        title: data.brief.title,
+   379→        subtitle: data.brief.subtitle,
+   380→        aiAssisted: true,
+   381→      };
+   382→    } catch {
+   383→      // The deterministic title stands — the product never depends on AI.
+   384→      brief = fallbackBrief(ds, report, []);
+   385→    }
+   386→
+   387→    set((s) => ({
+   388→      briefs: { ...s.briefs, [datasetId]: brief },
+   389→      briefState: s.activeDatasetId === datasetId ? "ready" : s.briefState,
+   390→    }));
+   391→    return brief;
+   392→  },
+   393→
+   394→  generateDashboard: async () => {
+   395→    const state = get();
+   396→    const project = state.project;
+   397→    const ds = state.datasets.find((d) => d.id === state.activeDatasetId);
+   398→    if (!project || !ds || state.generation.active) return;
+   399→
+   400→    set({
+   401→      generation: { active: true, stage: 0, stages: GENERATION_STAGES, detail: null },
+   402→    });
+   403→
+   404→    try {
+   405→      // 1 — the study (already computed; a beat for the eye).
+   406→      await wait(560);
+   407→      set({ generation: { active: true, stage: 1, stages: GENERATION_STAGES, detail: null } });
+   408→
+   409→      // 2 — headline figures.
+   410→      await wait(480);
+   411→      set({ generation: { active: true, stage: 2, stages: GENERATION_STAGES, detail: null } });
+   412→
+   413→      // 3 — comparisons.
+   414→      await wait(440);
+   415→      set({ generation: { active: true, stage: 3, stages: GENERATION_STAGES, detail: null } });
+   416→
+   417→      // 4 — the deterministic composition (real work), over the PREPARED data.
+   418→      const blueprint = await composeDashboard(resolveDataset(ds));
+   419→      if (blueprint.empty) {
+   420→        set({
+   421→          generation: { active: false, stage: 0, stages: GENERATION_STAGES, detail: null },
+   422→        });
+   423→        toast.error("Nothing to compose yet", {
+   424→          description: blueprint.emptyReason ?? "This dataset offers no elements to chart.",
+   425→        });
+   426→        return;
+   427→      }
+   428→      set({
+   429→        generation: {
+   430→          active: true,
+   431→          stage: 3,
+   432→          stages: GENERATION_STAGES,
+   433→          detail: `${blueprint.nodes.length} elements selected · ${blueprint.notes[0] ?? ""}`,
+   434→        },
+   435→      });
+   436→      await wait(620);
+   437→
+   438→      // 5 — naming (advisory, cached) and arrangement.
+   439→      set({ generation: { active: true, stage: 4, stages: GENERATION_STAGES, detail: `${blueprint.nodes.length} elements selected` } });
+   440→      const brief = await get().ensureBrief(ds.id);
+   441→      const arranged = arrangeDashboard(blueprint.nodes, project.canvas.width, {
+   442→        title: brief.title,
+   443→        subtitle: brief.subtitle,
+   444→      });
+   445→      const doc: DashboardDoc = {
+   446→        title: brief.title,
+   447→        subtitle: brief.subtitle,
+   448→        pages: [
+   449→          {
+   450→            id: "page-1",
+   451→            name: "Overview",
+   452→            nodes: arranged.nodes,
+   453→          },
+   454→        ],
+   455→        sourceDatasetId: ds.id,
+   456→        sourceDatasetName: ds.name,
+   457→        generatedAt: Date.now(),
+   458→        generator: "atelier-auto-v1",
+   459→        notes: blueprint.notes,
+   460→        aiAssisted: brief.aiAssisted,
+   461→      };
+   462→      const canvas: CanvasDoc = {
+   463→        ...project.canvas,
+   464→        width: arranged.width,
+   465→        height: arranged.height,
+   466→      };
+   467→
+   468→      let updatedMeta: ProjectMeta | null = null;
+   469→      try {
+   470→        updatedMeta = await updateProjectDashboard(project.id, doc, canvas);
+   471→      } catch (error) {
+   472→        console.warn("[atelier] dashboard persistence failed:", error);
+   473→        toast.error("The dashboard could not be saved", {
+   474→          description: "It is shown, but reopening the project will restore the empty board.",
+   475→        });
+   476→      }
+   477→
+   478→      set((s) => ({
+   479→        project: updatedMeta ?? { ...s.project!, canvas, dashboard: doc },
+   480→        dashboard: doc,
+   481→        generation: {
+   482→          active: false,
+   483→          stage: GENERATION_STAGES.length,
+   484→          stages: GENERATION_STAGES,
+   485→          detail: `${blueprint.nodes.length} elements · ${blueprint.notes[0] ?? "composed"}`,
+   486→        },
+   487→      }));
+   488→      void useProjectsStore.getState().refresh();
+   489→      toast.success("Dashboard generated", {
+   490→        description: `${blueprint.nodes.length} elements composed from “${ds.name}” — every one explained on the board.`,
+   491→      });
+   492→    } catch (error) {
+   493→      console.warn("[atelier] generation failed:", error);
+   494→      set({
+   495→        generation: { active: false, stage: 0, stages: GENERATION_STAGES, detail: null },
+   496→      });
+   497→      toast.error("Generation failed", {
+   498→        description: "The composer hit an unexpected error. Nothing was saved.",
+   499→      });
+   500→    }
+   501→  },
+   502→
+   503→  /* ---------------------------------------------------------------- *
+   504→   * Phase 6 — calculated fields & transformations
+   505→   * ---------------------------------------------------------------- */
+   506→
+   507→  calculatedFieldsOf: (datasetId) => {
+   508→    const dataset = get().datasets.find((d) => d.id === datasetId);
+   509→    return dataset?.calculatedFields ?? [];
+   510→  },
+   511→
+   512→  saveCalculatedField: async (datasetId, field) => {
+   513→    const dataset = get().datasets.find((d) => d.id === datasetId);
+   514→    if (!dataset) return false;
+   515→    const existing = dataset.calculatedFields ?? [];
+   516→    const others = existing.filter((f) => f.id !== field.id);
+   517→    const next = [...others, field];
+   518→
+   519→    const updated = await updateDatasetPreparation(datasetId, { calculatedFields: next });
+   520→    if (updated === null) {
+   521→      toast.error("The field could not be saved", {
+   522→        description: "Its formula is still in the editor — retry or close.",
+   523→      });
+   524→      return false;
+   525→    }
+   526→    invalidateResolution(datasetId);
+   527→    set((s) => ({
+   528→      datasets: s.datasets.map((d) => (d.id === datasetId ? updated : d)),
+   529→    }));
+   530→    // the prepared view changed — keep the SQL mirror in step
+   531→    void registerDatasetForDuck(resolveDataset(updated)).catch(() => undefined);
+   532→    // the effective dataset changed — suggestions may too
+   533→    void computeSuggestions(datasetId, set as (partial: Partial<EditorState>) => void, get);
+   534→    // phase 8 — any blend feeding from this dataset must follow the change
+   535→    void get().reconcileDerived();
+   536→    return true;
+   537→  },
+   538→
+   539→  removeCalculatedField: async (datasetId, fieldId) => {
+   540→    const dataset = get().datasets.find((d) => d.id === datasetId);
+   541→    if (!dataset) return false;
+   542→    const next = (dataset.calculatedFields ?? []).filter((f) => f.id !== fieldId);
+   543→    const updated = await updateDatasetPreparation(datasetId, { calculatedFields: next });
+   544→    if (updated === null) return false;
+   545→    invalidateResolution(datasetId);
+   546→    set((s) => ({
+   547→      datasets: s.datasets.map((d) => (d.id === datasetId ? updated : d)),
+   548→    }));
+   549→    void get().reconcileDerived();
+   550→    return true;
+   551→  },
+   552→
+   553→  saveTransforms: async (datasetId, steps) => {
+   554→    const dataset = get().datasets.find((d) => d.id === datasetId);
+   555→    if (!dataset) return false;
+   556→    const updated = await updateDatasetPreparation(datasetId, { transforms: steps });
+   557→    if (updated === null) {
+   558→      toast.error("The preparation could not be saved", {
+   559→        description: "The steps remain in the studio — retry or close.",
+   560→      });
+   561→      return false;
+   562→    }
+   563→    invalidateResolution(datasetId);
+   564→    set((s) => ({
+   565→      datasets: s.datasets.map((d) => (d.id === datasetId ? updated : d)),
+   566→    }));
+   567→    void registerDatasetForDuck(resolveDataset(updated)).catch(() => undefined);
+   568→    void computeSuggestions(datasetId, set as (partial: Partial<EditorState>) => void, get);
+   569→    void get().reconcileDerived();
+   570→    return true;
+   571→  },
+   572→
+   573→  resolvedDataset: (datasetId) => {
+   574→    const dataset = get().datasets.find((d) => d.id === datasetId);
+   575→    if (!dataset) return null;
+   576→    return resolveDataset(dataset);
+   577→  },
+   578→
+   579→  /* ---------------------------------------------------------------- *
+   580→   * Phase 8 — the data model: relationships & blends
+   581→   * ---------------------------------------------------------------- */
+   582→
+   583→  detectRelationships: async () => {
+   584→    const datasets = get().datasets;
+   585→    if (datasets.length < 2) return [];
+   586→    set({ modelDetecting: true });
+   587→    try {
+   588→      // a beat for the eye — detection itself is a synchronous scan
+   589→      await wait(140);
+   590→      const grids = datasets.map((d) => {
+   591→        const resolved = resolveDataset(d);
+   592→        return { id: resolved.id, name: resolved.name, columns: resolved.columns, rows: resolved.rows };
+   593→      });
+   594→      return detectRelationshipCandidates(grids);
+   595→    } finally {
+   596→      set({ modelDetecting: false });
+   597→    }
+   598→  },
+   599→
+   600→  applyRelationships: async (relationships) => {
+   601→    const project = get().project;
+   602→    if (!project) return false;
+   603→    const meta = await updateProjectModel(project.id, { relationships });
+   604→    if (meta === null) {
+   605→      toast.error("The relationships could not be saved", {
+   606→        description: "The edges remain in the editor — retry or close.",
+   607→      });
+   608→      return false;
+   609→    }
+   610→    set({ project: meta, relationships });
+   611→    await useProjectsStore.getState().refresh();
+   612→    return true;
+   613→  },
+   614→
+   615→  saveModelLayout: (layout) => {
+   616→    const project = get().project;
+   617→    if (!project) return;
+   618→    set({ project: { ...project, modelLayout: layout }, modelLayout: layout });
+   619→    if (modelLayoutSaveTimer) clearTimeout(modelLayoutSaveTimer);
+   620→    modelLayoutSaveTimer = setTimeout(() => {
+   621→      modelLayoutSaveTimer = null;
+   622→      void updateProjectModel(project.id, { modelLayout: layout })
+   623→        .then(() => useProjectsStore.getState().refresh())
+   624→        .catch(() => undefined);
+   625→    }, 700);
+   626→  },
+   627→
+   628→  createDerivedDataset: async (recipe, name) => {
+   629→    const state = get();
+   630→    const project = state.project;
+   631→    if (!project) return null;
+   632→    const nameOf = (id: string) => state.datasets.find((d) => d.id === id)?.name ?? "";
+   633→
+   634→    try {
+   635→      // 1 — the parents' effective grids (prepared views honour transforms).
+   636→      const current = new Map(state.datasets.map((d) => [d.id, d]));
+   637→      const gridOf = (id: string) => {
+   638→        const parent = current.get(id);
+   639→        if (!parent) throw new Error("A dataset this blend feeds from is no longer in the project.");
+   640→        const resolved = resolveDataset(parent);
+   641→        return { id: resolved.id, name: resolved.name, columns: resolved.columns, rows: resolved.rows };
+   642→      };
+   643→
+   644→      type DataColumnT = import("@/engines/data/types").DataColumn;
+   645→      type CellValueT = import("@/engines/data/types").CellValue;
+   646→      let columns: DataColumnT[];
+   647→      let rows: CellValueT[][];
+   648→      if (recipe.kind === "union") {
+   649→        const parts = recipe.datasetIds.map(gridOf);
+   650→        const result = computeUnion(parts);
+   651→        columns = result.columns;
+   652→        rows = result.rows;
+   653→      } else {
+   654→        const base = gridOf(recipe.baseDatasetId);
+   655→        const hops = recipe.hops.map((hop) => ({ ...hop, grid: gridOf(hop.datasetId) }));
+   656→        const result = computeJoinChain(base, hops);
+   657→        columns = result.columns;
+   658→        rows = result.rows;
+   659→      }
+   660→      if (rows.length === 0) {
+   661→        toast.error("This blend produced no rows", {
+   662→          description: "Every join key missed — try another join type or key pair.",
+   663→        });
+   664→        return null;
+   665→      }
+   666→
+   667→      // 2 — the fresh study of the blended grid.
+   668→      const profile = profileDataset(columns, rows);
+   669→      const intelligence = buildIntelligence(profile, columns, rows);
+   670→
+   671→      // 3 — the derived record, persisted as its own dataset.
+   672→      const fallbackName = blendName(recipe, nameOf);
+   673→      const record: DatasetRecord = {
+   674→        id: newId(),
+   675→        projectId: project.id,
+   676→        name: (name ?? "").trim() !== "" ? name!.trim() : fallbackName,
+   677→        sourceName: describeRecipe(recipe, nameOf),
+   678→        kind: "derived",
+   679→        sizeBytes: Math.max(1024, rows.length * columns.length * 14),
+   680→        rowCount: rows.length,
+   681→        columns,
+   682→        profile,
+   683→        rows,
+   684→        intelligence,
+   685→        derivation: recipe,
+   686→        revision: 1,
+   687→      };
+   688→      const meta = await addDatasetToProject(record);
+   689→      if (meta === null) {
+   690→        toast.error("The blend could not be saved", {
+   691→          description: "Nothing was written — retry or close the dialog.",
+   692→        });
+   693→        return null;
+   694→      }
+   695→
+   696→      derivationSignatures.set(record.id, derivationSignatureOf(recipe, current));
+   697→      set((s) => ({
+   698→        project: meta,
+   699→        datasets: [...s.datasets, record],
+   700→        relationships: s.relationships,
+   701→        activeDatasetId: record.id,
+   702→        suggestions: null,
+   703→        suggestionsState: "loading",
+   704→        insights: null,
+   705→        insightsState: "loading",
+   706→      }));
+   707→      void registerDatasetForDuck(record).catch(() => undefined);
+   708→      void computeSuggestions(record.id, set as (partial: Partial<EditorState>) => void, get);
+   709→      await useProjectsStore.getState().refresh();
+   710→      return record;
+   711→    } catch (error) {
+   712→      console.warn("[atelier] blend failed:", error);
+   713→      toast.error("The blend could not be computed", {
+   714→        description:
+   715→          error instanceof Error ? error.message : "Check the key fields and try again.",
+   716→      });
+   717→      return null;
+   718→    }
+   719→  },
+   720→
+   721→  removeDataset: async (id) => {
+   722→    const state = get();
+   723→    const project = state.project;
+   724→    if (!project) return false;
+   725→    const dataset = state.datasets.find((d) => d.id === id);
+   726→    if (!dataset) return false;
+   727→
+   728→    // A blend feeding from this dataset would break — block the removal.
+   729→    const dependent = state.datasets.find(
+   730→      (d) => d.id !== id && d.derivation && recipeDatasetIds(d.derivation).includes(id),
+   731→    );
+   732→    if (dependent) {
+   733→      toast.error(`“${dataset.name}” feeds the blend “${dependent.name}”`, {
+   734→        description: "Remove that blend first, then this dataset can leave the archive.",
+   735→      });
+   736→      return false;
+   737→    }
+   738→
+   739→    const meta = await deleteDatasetPersist(id);
+   740→    if (meta === null) {
+   741→      toast.error("The dataset could not be removed", {
+   742→        description: "It remains in the project — nothing was deleted.",
+   743→      });
+   744→      return false;
+   745→    }
+   746→    const relationships = state.relationships.filter(
+   747→      (r) => r.leftDatasetId !== id && r.rightDatasetId !== id,
+   748→    );
+   749→    const modelLayout = { ...state.modelLayout };
+   750→    delete modelLayout[id];
+   751→    const withModel = await updateProjectModel(project.id, { relationships, modelLayout });
+   752→
+   753→    const remaining = state.datasets.filter((d) => d.id !== id);
+   754→    const activeDatasetId =
+   755→      state.activeDatasetId === id ? (remaining[0]?.id ?? null) : state.activeDatasetId;
+   756→    set({
+   757→      project: withModel ?? meta,
+   758→      datasets: remaining,
+   759→      activeDatasetId,
+   760→      relationships,
+   761→      modelLayout,
+   762→      suggestions: null,
+   763→      suggestionsState: activeDatasetId ? "loading" : "idle",
+   764→      insights: null,
+   765→      insightsState: activeDatasetId ? "loading" : "idle",
+   766→    });
+   767→    if (activeDatasetId) {
+   768→      void computeSuggestions(activeDatasetId, set as (partial: Partial<EditorState>) => void, get);
+   769→    }
+   770→    await useProjectsStore.getState().refresh();
+   771→    toast.success(`“${dataset.name}” removed`, {
+   772→      description: dataset.derivation
+   773→        ? "The datasets it was blended from are untouched."
+   774→        : "Any charts bound to it now show their snapshot.",
+   775→    });
+   776→    return true;
+   777→  },
+   778→
+   779→  createUnifiedWorkspace: async () => {
+   780→    const state = get();
+   781→    const project = state.project;
+   782→    if (!project) return null;
+   783→    if (state.datasets.length < 2) {
+   784→      toast.error("The unified workspace needs at least two datasets", {
+   785→        description: "Import a second table (orders, customers, products…) and try again.",
+   786→      });
+   787→      return null;
+   788→    }
+   789→
+   790→    // 1 — study the archive for keys (fresh, whatever the saved model says).
+   791→    const candidates = await get().detectRelationships();
+   792→    if (candidates.length === 0) {
+   793→      toast.error("No keys between these tables were detected", {
+   794→        description:
+   795→          "Connect them by hand in the model editor — then the workspace can be built.",
+   796→      });
+   797→      return null;
+   798→    }
+   799→
+   800→    // 2 — merge the detected edges into the saved model (existing edges win).
+   801→    const byKey = new Map(
+   802→      get().relationships.map((r) => [
+   803→        relationshipKey(r.leftDatasetId, r.leftField, r.rightDatasetId, r.rightField),
+   804→        r,
+   805→      ]),
+   806→    );
+   807→    let added = 0;
+   808→    for (const candidate of candidates) {
+   809→      const key = relationshipKey(
+   810→        candidate.leftDatasetId,
+   811→        candidate.leftField,
+   812→        candidate.rightDatasetId,
+   813→        candidate.rightField,
+   814→      );
+   815→      if (byKey.has(key)) continue;
+   816→      byKey.set(key, {
+   817→        id: newId(),
+   818→        leftDatasetId: candidate.leftDatasetId,
+   819→        leftField: candidate.leftField,
+   820→        rightDatasetId: candidate.rightDatasetId,
+   821→        rightField: candidate.rightField,
+   822→        cardinality: candidate.cardinality,
+   823→        detected: true,
+   824→        matchRate: candidate.matchRate,
+   825→        createdAt: Date.now(),
+   826→      });
+   827→      added += 1;
+   828→    }
+   829→    const relationships = [...byKey.values()];
+   830→    if (added > 0) {
+   831→      const ok = await get().applyRelationships(relationships);
+   832→      if (!ok) return null;
+   833→    }
+   834→
+   835→    // 3 — plan the blend around the fact table.
+   836→    const plan = planUnifiedWorkspace(
+   837→      state.datasets.map((d) => ({ id: d.id, name: d.name })),
+   838→      relationships,
+   839→    );
+   840→    if (plan === null) {
+   841→      toast.error("No fact table to build the workspace on", {
+   842→        description: "The detected keys do not connect one table to the others yet.",
+   843→      });
+   844→      return null;
+   845→    }
+   846→
+   847→    // 4 — materialize: left joins from the fact, duplicate keys dropped.
+   848→    const recipe: DerivationRecipe = {
+   849→      kind: "join",
+   850→      baseDatasetId: plan.baseDatasetId,
+   851→      hops: plan.hops.map((hop) => ({
+   852→        datasetId: hop.datasetId,
+   853→        leftField: hop.leftField,
+   854→        rightField: hop.rightField,
+   855→        joinType: "left",
+   856→        dropRightKey: true,
+   857→      })),
+   858→    };
+   859→    const factName = state.datasets.find((d) => d.id === plan.baseDatasetId)?.name ?? "Workspace";
+   860→    const record = await get().createDerivedDataset(recipe, `Workspace · ${factName}`);
+   861→    if (record) {
+   862→      toast.success("The unified workspace is ready", {
+   863→        description:
+   864→          `${plan.hops.length} table${plan.hops.length === 1 ? "" : "s"} blended onto “${factName}” — ${record.rowCount.toLocaleString()} rows. ${plan.notes[0] ?? ""}`.slice(0, 120),
+   865→      });
+   866→    }
+   867→    return record;
+   868→  },
+   869→
+   870→  reconcileDerived: async () => {
+   871→    const state = get();
+   872→    if (!state.project) return;
+   873→    const derived = state.datasets.filter((d) => d.derivation);
+   874→    if (derived.length === 0) return;
+   875→
+   876→    // Topological order: a blend that feeds another blend settles first.
+   877→    const byId = new Map(state.datasets.map((d) => [d.id, d]));
+   878→    const ordered: DatasetRecord[] = [];
+   879→    const done = new Set<string>();
+   880→    const visiting = new Set<string>();
+   881→    const visit = (dataset: DatasetRecord): void => {
+   882→      if (done.has(dataset.id)) return;
+   883→      if (visiting.has(dataset.id)) return; // a cycle is left untouched
+   884→      visiting.add(dataset.id);
+   885→      for (const parentId of recipeDatasetIds(dataset.derivation!)) {
+   886→        const parent = byId.get(parentId);
+   887→        if (parent?.derivation) visit(parent);
+   888→      }
+   889→      visiting.delete(dataset.id);
+   890→      done.add(dataset.id);
+   891→      if (dataset.derivation) ordered.push(dataset);
+   892→    };
+   893→    for (const dataset of derived) visit(dataset);
+   894→
+   895→    // The working set: resolved parents, updated as blends recompute.
+   896→    const current = new Map(state.datasets.map((d) => [d.id, d]));
+   897→
+   898→    for (const dataset of ordered) {
+   899→      if (get().projectId !== state.projectId) return; // the project closed mid-flight
+   900→      const recipe = dataset.derivation!;
+   901→      const signature = derivationSignatureOf(recipe, current);
+   902→      if (derivationSignatures.get(dataset.id) === signature) continue;
+   903→
+   904→      try {
+   905→        const gridOf = (id: string) => {
+   906→          const parent = current.get(id);
+   907→          if (!parent) throw new Error(`A parent dataset is missing (${id}).`);
+   908→          const resolved = resolveDataset(parent);
+   909→          return { id: resolved.id, name: resolved.name, columns: resolved.columns, rows: resolved.rows };
+   910→        };
+   911→        type DataColumnT = import("@/engines/data/types").DataColumn;
+   912→        type CellValueT = import("@/engines/data/types").CellValue;
+   913→        let columns: DataColumnT[];
+   914→        let rows: CellValueT[][];
+   915→        if (recipe.kind === "union") {
+   916→          const result = computeUnion(recipe.datasetIds.map(gridOf));
+   917→          columns = result.columns;
+   918→          rows = result.rows;
+   919→        } else {
+   920→          const base = gridOf(recipe.baseDatasetId);
+   921→          const hops = recipe.hops.map((hop) => ({ ...hop, grid: gridOf(hop.datasetId) }));
+   922→          const result = computeJoinChain(base, hops);
+   923→          columns = result.columns;
+   924→          rows = result.rows;
+   925→        }
+   926→        const profile = profileDataset(columns, rows);
+   927→        const intelligence = buildIntelligence(profile, columns, rows);
+   928→        const updated = await updateDatasetRecord(dataset.id, {
+   929→          columns,
+   930→          rows,
+   931→          profile,
+   932→          intelligence,
+   933→          rowCount: rows.length,
+   934→          sizeBytes: Math.max(1024, rows.length * columns.length * 14),
+   935→          revision: (dataset.revision ?? 0) + 1,
+   936→        });
+   937→        if (updated === null) continue; // persistence failed — keep the old grid
+   938→
+   939→        invalidateResolution(dataset.id);
+   940→        current.set(dataset.id, updated);
+   941→        derivationSignatures.set(dataset.id, signature);
+   942→        set((s) => ({
+   943→          datasets: s.datasets.map((d) => (d.id === dataset.id ? updated : d)),
+   944→        }));
+   945→        void registerDatasetForDuck(updated).catch(() => undefined);
+   946→      } catch (error) {
+   947→        console.warn(`[atelier] Could not recompute the blend "${dataset.name}":`, error);
+   948→      }
+   949→    }
+   950→
+   951→    // Any blend that changed may feed the active study — refresh it once.
+   952→    const activeId = get().activeDatasetId;
+   953→    if (activeId && get().datasets.some((d) => d.id === activeId && d.derivation)) {
+   954→      void computeSuggestions(activeId, set as (partial: Partial<EditorState>) => void, get);
+   955→    }
+   956→  },
+   957→}));
+   958→
+   959→/* ------------------------------------------------------------------ *
+   960→ * Phase 8 helpers
+   961→ * ------------------------------------------------------------------ */
+   962→
+   963→/** Every dataset id a recipe references. */
+   964→function recipeDatasetIds(recipe: DerivationRecipe): string[] {
+   965→  if (recipe.kind === "union") return [...recipe.datasetIds];
+   966→  return [recipe.baseDatasetId, ...recipe.hops.map((hop) => hop.datasetId)];
+   967→}
+   968→
+   969→/** Identity of a relationship edge, orientation-independent. */
+   970→function relationshipKey(
+   971→  leftDatasetId: string,
+   972→  leftField: string,
+   973→  rightDatasetId: string,
+   974→  rightField: string,
+   975→): string {
+   976→  return [leftDatasetId, leftField, rightDatasetId, rightField].sort().join("\u2192");
+   977→}
+   978→
+   979→/**
+   980→ * The fingerprint of a blend's inputs: the recipe plus the identity of every
+   981→ * parent's effective data. When this is unchanged, the blend is already in
+   982→ * step with its parents and the recompute is skipped.
+   983→ */
+   984→function derivationSignatureOf(
+   985→  recipe: DerivationRecipe,
+   986→  current: Map<string, DatasetRecord>,
+   987→): string {
+   988→  const describe = (id: string): string => {
+   989→    const parent = current.get(id);
+   990→    if (!parent) return `${id}:missing`;
+   991→    const resolved = resolveDataset(parent);
+   992→    return [
+   993→      resolved.id,
+   994→      resolved.rows.length,
+   995→      resolved.columns.length,
+   996→      parent.revision ?? 0,
+   997→      (parent.transforms ?? []).length,
+   998→      (parent.calculatedFields ?? []).map((f) => `${f.id}:${f.formula}`).join(";"),
+   999→    ].join("|");
+  1000→  };
+  1001→  if (recipe.kind === "union") {
+  1002→    return `union|${recipe.datasetIds.map(describe).join("||")}`;
+  1003→  }
+  1004→  return `join|${describe(recipe.baseDatasetId)}||${recipe.hops
+  1005→    .map(
+  1006→      (hop) =>
+  1007→        `${describe(hop.datasetId)}|${hop.leftField}|${hop.rightField}|${hop.joinType}|${hop.dropRightKey ?? false}`,
+  1008→    )
+  1009→    .join("||")}`;
+  1010→}
+  1011→
+  1012→async function computeSuggestions(
+  1013→  datasetId: string,
+  1014→  set: (partial: Partial<EditorState>) => void,
+  1015→  get: () => EditorState
+  1016→) {
+  1017→  const token = ++suggestionToken;
+  1018→  const dataset = get().datasets.find((d) => d.id === datasetId);
+  1019→  if (!dataset) {
+  1020→    set({ suggestions: null, suggestionsState: "idle", insights: null, insightsState: "idle" });
+  1021→    return;
+  1022→  }
+  1023→
+  1024→  // Phase 6 — the analysis reads the PREPARED dataset: transformation
+  1025→  // pipeline folded, calculated columns appended. Resolution is cached,
+  1026→  // so this is cheap after the first call.
+  1027→  const effective = resolveDataset(dataset);
+  1028→
+  1029→  // The deterministic intelligence study — Phase 2.
+  1030→  try {
+  1031→    const intelligence =
+  1032→      effective.intelligence ??
+  1033→      buildIntelligence(effective.profile, effective.columns, effective.rows);
+  1034→    if (token !== suggestionToken) return;
+  1035→    set({ insights: intelligence, insightsState: "ready" });
+  1036→  } catch {
+  1037→    if (token !== suggestionToken) return;
+  1038→    set({ insights: null, insightsState: "ready" });
+  1039→  }
+  1040→
+  1041→  // Visual recommendations from the visualization engine.
+  1042→  try {
+  1043→    const recommendations = await recommendDataset(effective);
+  1044→    if (token !== suggestionToken) return; // a newer request superseded this one
+  1045→    set({ suggestions: recommendations, suggestionsState: "ready" });
+  1046→  } catch {
+  1047→    if (token !== suggestionToken) return;
+  1048→    set({ suggestions: null, suggestionsState: "ready" });
+  1049→  }
+  1050→}
+  1051→
